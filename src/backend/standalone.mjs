@@ -483,6 +483,22 @@ export function createStandaloneBackend(cfg, { log = () => {}, toolRegistry } = 
   }
 
   // ── 一个回合：模型 ↔ 工具 循环 ─────────────────────────────────────────────
+  /**
+   * 记下每个回合里「只有正文」的 assistant 消息（对象引用，只放内存）。
+   * reserved2 下正文不会转发到 QQ，bridge 判定丢弃后会调 markTurnUnsent 给它们打标，
+   * 否则模型下一轮看历史会以为这句话已经说出去了，越来越习惯「写正文就等于发言」。
+   * 不往消息对象上加字段：历史会原样发给接口，多余字段有的服务商会报错。
+   */
+  const TURN_TEXT_KEEP = 8;
+  function rememberTurnText(s, turn, msg) {
+    s.turnTexts ??= new Map();
+    const list = s.turnTexts.get(turn) ?? [];
+    list.push(msg);
+    s.turnTexts.set(turn, list);
+    while (s.turnTexts.size > TURN_TEXT_KEEP) s.turnTexts.delete(s.turnTexts.keys().next().value);
+  }
+  const UNSENT_MARK = '〔未发送：这段正文只是写在后台，没有发到 QQ，对方没看到〕';
+
   async function runTurnOnce(s, userText) {
     const turn = ++s.turnSeq;
     meta.turnSeq = (meta.turnSeq ?? 0) + 1;
@@ -502,7 +518,9 @@ export function createStandaloneBackend(cfg, { log = () => {}, toolRegistry } = 
           diagnosticContext: { sessionId: s.id, turn, step, preset: s.systemPrompt, roleCard: s.roleCard, summary: s.summary } });
         const text = String(reply.content ?? '').trim();
         if (text) {
-          s.messages.push({ role: 'assistant', content: text });
+          const textMsg = { role: 'assistant', content: text };
+          s.messages.push(textMsg);
+          rememberTurnText(s, turn, textMsg);
           const usageBuckets = ledgerUsageOf(reply.usage);
           emit(s.id, {
             type: 'assistant/message',
@@ -561,11 +579,14 @@ export function createStandaloneBackend(cfg, { log = () => {}, toolRegistry } = 
         }
         if (pendingImages.length) {
           // 一次最多补两张：再多既撑上下文也烧 token，够模型认图了。
+          // 这条只能用 user 角色，模型容易把它当成「对方新发来的话」而直接写正文回复，
+          // 所以文字里写明它只是工具附件。standalone 也服务 chat 等会自动转发正文的模式，
+          // 这里不写「正文不会发出」这种只对 reserved2 成立的话。
           const picked = pendingImages.slice(0, MAX_TOOL_IMAGES);
           s.messages.push({
             role: 'user',
             content: [
-              { type: 'text', text: `（上面工具返回的图片，共 ${pendingImages.length} 张${pendingImages.length > picked.length ? `，只附前 ${picked.length} 张` : ''}）` },
+              { type: 'text', text: `（系统附件：这是上面工具调用返回的图片，共 ${pendingImages.length} 张${pendingImages.length > picked.length ? `，只附前 ${picked.length} 张` : ''}。这不是新消息，也不是对方在说话；看完图按你刚才的流程继续，该用工具做的事照样用工具做。）` },
               ...picked.map((im) => ({ type: 'image_url', image_url: { url: `data:${im.mimeType};base64,${im.data}` } }))
             ]
           });
@@ -727,6 +748,26 @@ export function createStandaloneBackend(cfg, { log = () => {}, toolRegistry } = 
 
       async list() {
         return rpcOk({ sessions: [...sessions.values()].map((s) => ({ sessionId: s.id, workspaceId: s.workspaceId, preset: s.preset })) });
+      },
+
+      /**
+       * bridge 判定某回合的正文没有发出去时调用：给那一回合的纯正文 assistant 消息加「未发送」前缀。
+       * 只认内存里记下的对象引用；消息已被裁剪/摘要掉，或进程重启过，就什么都不做。
+       */
+      async markTurnUnsent({ sessionId, turn } = {}) {
+        const s = sessions.get(sessionId);
+        const list = s?.turnTexts?.get(Number(turn));
+        if (!s || !list?.length) return rpcOk({ marked: 0 });
+        let marked = 0;
+        for (const msg of list) {
+          if (!s.messages.includes(msg)) continue;
+          if (typeof msg.content !== 'string' || msg.content.startsWith(UNSENT_MARK)) continue;
+          msg.content = `${UNSENT_MARK}\n${msg.content}`;
+          marked += 1;
+        }
+        s.turnTexts.delete(Number(turn));
+        if (marked) saveSession(s);
+        return rpcOk({ marked });
       }
     },
 

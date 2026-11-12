@@ -32,7 +32,7 @@ import { QuietHours } from './quiet-hours.mjs';
 import * as diaryLib from './memory-diary.mjs';
 import { llmThinkingBody } from './llm-params.mjs';
 import { DEFAULT_QZONE_PROMPT, QZONE_PLACEHOLDERS, effectiveTemplate, normalizeTemplate, renderQzonePrompt } from './qzone-prompt.mjs';
-import { HOOK_LIMIT, HOOK_MIN_SCORE, collectChatHooks, collectDiaryHooks, collectHooks, formatHookBlock, hookSourceLabel, hookSummary, signatureOf } from './qzone-hook.mjs';
+import { HOOK_LIMIT, HOOK_MIN_SCORE, collectChatHooksFromSessions, collectDiaryHooks, collectHooks, formatHookBlock, hookLabel, hookSourceLabel, hookSummary, mergeDiaryDays, signatureOf } from './qzone-hook.mjs';
 import { createWeatherClient, clockText, hourInZone, monthInZone, periodOf, startOfDay, weatherLine, weatherRule } from './qzone-weather.mjs';
 import { NONE_PLACE_LABEL, buildPlaceBlock, loadPlacePool, pickPlaces, slotOfHour, verifyPlace } from './qzone-places.mjs';
 import { buildWorldPrompt } from './world-prompt.mjs';
@@ -2070,19 +2070,18 @@ async function main() {
     const display = label || `[语音 ${sent.detail}]`;
     const entry = {
       messageId: sent.messageId ? String(sent.messageId) : null,
-      sender: '我',
+      sender: diaryRoleName(),
       text: truncateText(display, 200),
       plain: truncateText(display, 200),
       quoteTargetIsSelf: false,
-      isOwner: true,
-      ownerLabel: '我',
+      isOwner: false,
       isSelf: true,
-      at: Date.now()
+      time: Date.now()
     };
     st.recentMessages.push(entry);
     if (st.recentMessages.length > 200) st.recentMessages = st.recentMessages.slice(-200);
-    st.lastAiReplyAt = entry.at;
-    st.lastActionAt = entry.at;
+    st.lastAiReplyAt = entry.time;
+    st.lastActionAt = entry.time;
     st.wakeConfig.noActionCount = 0;
     saveSocialV2State();
   }
@@ -5165,6 +5164,7 @@ async function main() {
           if (merged.enabled !== undefined) merged.enabled = merged.enabled === true;
           // 防霸屏开关：随机沉默 / 连发冷静（布尔严格化 + 概率与轮数 clamp）
           if (merged.silenceEnabled !== undefined) merged.silenceEnabled = merged.silenceEnabled === true;
+          if (merged.silenceMarkRead !== undefined) merged.silenceMarkRead = merged.silenceMarkRead === true;
           if (merged.cooldownEnabled !== undefined) merged.cooldownEnabled = merged.cooldownEnabled === true;
           if (merged.silenceProbability !== undefined) {
             const raw = merged.silenceProbability;
@@ -6280,14 +6280,13 @@ async function main() {
               : '[拍一拍] 我拍了拍你';
             st.recentMessages.push({
               messageId: null,
-              sender: '我',
+              sender: diaryRoleName(),
               text: pokeText,
               plain: pokeText,
               tail: pokeText,
               kind: 'poke',
               quoteTargetIsSelf: false,
-              isOwner: true,
-              ownerLabel: '我',
+              isOwner: false,
               isSelf: true,
               media: [],
               hasMedia: false,
@@ -6653,12 +6652,11 @@ async function main() {
             const text = `[表情包:${label}]`;
             st.recentMessages.push({
               messageId: sent.messageId ? String(sent.messageId) : null,
-              sender: '我',
+              sender: diaryRoleName(),
               text: truncateText(text, 200),
               plain: truncateText(text, 200),
               quoteTargetIsSelf: false,
-              isOwner: true,
-              ownerLabel: '我',
+              isOwner: false,
               isSelf: true,
               media: [],
               hasMedia: false,
@@ -9553,6 +9551,10 @@ async function main() {
         replyCheckTimer: null,
         proactiveTimer: null,
         rateLimitRetryTimer: null,
+        // 「上一轮漏了回合收尾」的挂起标记（时间戳，0 = 无）与它的兜底定时器。
+        // 有了它就不用为了提醒另开一个回合（详见 wakeReminderTailV2）。
+        wakeReminderPendingAt: 0,
+        wakeReminderFallbackTimer: null,
         lastIncomingAt: 0,
         proactiveSentAt: 0,
         proactiveDay: '',
@@ -9635,6 +9637,8 @@ async function main() {
             sleepTimer: null,
             replyCheckTimer: null,
             proactiveTimer: null,
+            wakeReminderPendingAt: Number(val.wakeReminderPendingAt) || 0,
+            wakeReminderFallbackTimer: null,
             lastIncomingAt: Number(val.lastIncomingAt) || 0,
             proactiveSentAt: Number(val.proactiveSentAt) || 0,
             proactiveDay: String(val.proactiveDay ?? ''),
@@ -9697,6 +9701,8 @@ async function main() {
           }
           ensureWakeableV2(st, { skipSave: true, key });
           scheduleProactiveCheckV2(key);
+          // 重启前挂起的「漏收尾」提醒：重建兜底定时器，别让它因为进程重启而永远悬空。
+          if (Number(st.wakeReminderPendingAt) > 0) scheduleWakeReminderFallbackV2(key);
         }
         // 加载阶段统一落盘一次，避免 ensureWakeableV2 中途写盘覆盖未加载会话。
         // 但只有在文件仍是「我们读到的那一份」时才写：否则说明有另一个进程写过它，
@@ -9736,6 +9742,7 @@ async function main() {
           wakeTimes: st.wakeTimes.slice(-200),
           sendTimes: st.sendTimes.slice(-500),
           stickerCollectTimes: Array.isArray(st.stickerCollectTimes) ? st.stickerCollectTimes.slice(-500) : [],
+          wakeReminderPendingAt: st.wakeReminderPendingAt || 0,
           lastIncomingAt: st.lastIncomingAt || 0,
           proactiveSentAt: st.proactiveSentAt || 0,
           proactiveDay: st.proactiveDay || '',
@@ -10658,7 +10665,7 @@ async function main() {
       promptText = buildWakePromptV2(key, opts.wakeReason);
       wakeSnapshot = buildWakeSnapshotV2(key);
       if (wakeSnapshot) {
-        promptText += `\n\n【本次消息快照】\n${JSON.stringify(wakeSnapshot)}\n以上消息已提供，无需重复查询；partial=true 时用 qq_get_unread_messages(afterSeq=readThroughSeq) 继续读取。先处理当前消息；回复前如需确认后续补充，用 qq_wait_for_messages(purpose="reply") 补足短静默，已安静够久会立即返回，不要先长等。收尾只确认你已处理的 readThroughSeq（本地 seq，非 QQ messageId），传给 qq_mark_read 或 qq_set_wake_config 的 throughSeq；新到消息留待处理。`;
+        promptText += `\n\n【本次消息快照】\n${JSON.stringify(wakeSnapshot)}\n字段说明：sender 是发言人名字；isSelf=true 表示这条是你自己发的（sender 就是你）；isOwner=true 表示管理员（你的制作人）；isSelf 和 isOwner 都为 false 才是别人。\n以上消息已提供，无需重复查询；partial=true 时用 qq_get_unread_messages(afterSeq=readThroughSeq) 继续读取。先处理当前消息；回复前如需确认后续补充，用 qq_wait_for_messages(purpose="reply") 补足短静默，已安静够久会立即返回，不要先长等。收尾只确认你已处理的 readThroughSeq（本地 seq，非 QQ messageId），传给 qq_mark_read 或 qq_set_wake_config 的 throughSeq；新到消息留待处理。`;
       }
     }
     let content = [{ type: 'text', text: withSlangContext(promptText) }];
@@ -11456,13 +11463,14 @@ async function main() {
     const list = Array.isArray(messages) ? messages : [];
     for (let i = 0; i < list.length; i++) {
       const text = redactKnownTokensOnly(String(list[i] ?? '')).slice(0, 200);
+      // 自己发的消息不是「管理员」发的：isOwner 必须为 false，否则模型会把
+      // 「我」和制作人混成一个人（sender 用角色名，isSelf 才表示「这条是我说的」）。
       st.recentMessages.push({
-        sender: '我',
+        sender: diaryRoleName(),
         text,
         plain: text,
         quoteTargetIsSelf: false,
-        isOwner: true,
-        ownerLabel: '我',
+        isOwner: false,
         isSelf: true,
         time: now + i * 1000
       });
@@ -11726,8 +11734,11 @@ async function main() {
       return false;
     };
     if (v2ToolEnabled('getUnread')) {
-      // Oldest unread first: a budget cutoff must not silently acknowledge unseen messages.
-      for (const msg of st.unread.slice(0, maxUnread)) if (!tryAdd('messages', msg)) break;
+      // 取最新的一批未读，而不是最老的一批。从最老的取，模型每次醒来看到的都是几小时前的
+      // 积压（线上实测：群聊未读堆到 27 条时，内联给它的是 12:59~14:15 那一段），于是它
+      // 对着过时的话题逐条回应。更老的积压不在这一批预算里，靠回合结束的自动已读清掉
+      // （见 turn/end 的「看过即已读」），不会无限堆积。
+      for (const msg of st.unread.slice(-maxUnread)) if (!tryAdd('messages', msg)) break;
     }
     if (v2ToolEnabled('getRecent') && maxRecent > 0) {
       const unread = new Set(st.unread.map((m) => m.seq));
@@ -11748,10 +11759,16 @@ async function main() {
     return { purpose: 'reply', quietMs, remainingQuietMs: Math.max(0, quietMs - elapsedMs) };
   }
 
-  // 机器人自己的身份（昵称 + QQ 号）。**必须显式写进 prompt**：
+  // 机器人账号的寻址信息（QQ 号 + 网关抓到的账号昵称）。**必须显式写进 prompt**：
   // agent 能看到的消息里只有 "@樰" 这串文本，没人告诉它"樰"就是它自己，于是它会把
   // @自己 当成 @别人、已读不回（issue #29）。群名片可能与昵称不同，但 at/引用段里
   // 带的是 QQ 号，所以两条都给。
+  //
+  // 措辞红线：这里只能讲「这个 QQ 账号在消息里怎么被称呼」，**绝不能讲「你是谁/你的名字」**。
+  // 账号昵称是 QQ 资料里随手填的显示名（可以是任何东西，还能随时改），与人设无关；
+  // 旧文案写成「你的身份/你在 QQ 上的昵称是 X」，模型会把它当成身份声明，直接盖过
+  // system 里的角色卡 —— 表现就是换了角色卡仍然用旧角色的口吻说话。
+  // 和 selfNameKeys() 的取舍一致：账号昵称只用于寻址（谁在叫你），不参与人格。
   function selfIdentityTextV2() {
     const name = String(selfDisplayName || '').trim();
     const id = String(selfUserId || '').trim();
@@ -11759,9 +11776,13 @@ async function main() {
     const label = name ? `「${name}」` : '（昵称未取到）';
     const idText = id ? `（QQ ${id}）` : '';
     const callBits = name
-      ? `消息里出现「@${name}」、有人叫「${name}」、或引用你的消息，指的都是你 —— 不要当成别人`
-      : '被 @、被叫到你的昵称、或引用你的消息，指的都是你 —— 不要当成别人';
-    return `【你的身份】你在 QQ 上的昵称是${label}${idText}。${callBits}；群名片可能与昵称不同，at/引用段里带${id ? ` ${id} ` : '你的 QQ 号'}就是在叫你。\n\n`;
+      ? `消息里出现「@${name}」、有人叫「${name}」、或引用你的消息，指的都是你所在的这个账号 —— 不要当成别人`
+      : '被 @、被叫到你的账号昵称、或引用你的消息，指的都是你所在的这个账号 —— 不要当成别人';
+    // 有角色卡时才强调「以角色卡为准」；没设角色时不提，免得指向不存在的东西。
+    const personaRule = readRoleState().role
+      ? '这只是账号资料里的显示名，**不是你的名字，也不代表你的性格或说话方式** —— 你是谁、怎么说话，一律以 system 消息里的角色卡为准。'
+      : '这只是账号资料里的显示名，**不是你的名字**。';
+    return `【你的 QQ 账号】这个账号在 QQ 上的显示昵称是${label}${idText}。${personaRule}${callBits}；群名片可能与昵称不同，at/引用段里带${id ? ` ${id} ` : '你的 QQ 号'}就是在叫你。\n\n`;
   }
 
   function buildWakePromptV2(key, reason) {
@@ -11909,7 +11930,12 @@ async function main() {
         placeBlock: ''
       };
       qzoneState.pendingHook = ctx.hooks?.[0]
-        ? { text: String(ctx.hooks[0].text).slice(0, 120), source: String(ctx.hooks[0].source ?? ''), score: Number(ctx.hooks[0].score) || 0 }
+        ? {
+            text: String(ctx.hooks[0].text).slice(0, 120),
+            source: String(ctx.hooks[0].source ?? ''),
+            session: String(ctx.hooks[0].session ?? ''),
+            score: Number(ctx.hooks[0].score) || 0
+          }
         : null;
       qzoneState.pendingClock = String(ctx.clock ?? '');
       const slot = ctx.slot || String(qzoneState.nextTag ?? '') || '这会儿';
@@ -11922,7 +11948,7 @@ async function main() {
       // 留空就用默认（work/test-qzone-prompt.mjs 守着结构）。
       const modeNote = picked === 'topic'
         ? '（「接群里的茬」）把你最近看到的、大家聊过的某个话题，写成你自己的感受——但**不要提具体是谁说的、也不要复述原话**，只留那点情绪。'
-        : '（「写自己」）偏重：' + pillar.text + '。但**只写上面那件真事**，把它归到这一类里说，不要另起一件。';
+        : '（「写自己」）偏重：' + pillar.text + '。这只是倾向，不是命题：只写上面那件真事给你的反应，不要为了凑这一类另编一件事。';
       const imageHint = withImage
         ? `（这次配图模式是 ${conf.imageMode}，会按这句描述出图）`
         : '（这次不配图，可以留空）';
@@ -11958,6 +11984,56 @@ async function main() {
     return `${roleLine}${identityLine}${tokenLine}【提醒】你还没有完成回合收尾。请调用 qq_set_wake_config 设置下一次唤醒条件（例如继续潜水多久、@/名字/关键词/提问/概率/指定成员等），或者调用 qq_mark_read 表示你看过且决定不接。这是为了防止你忘记收尾后进入“永眠”。注意：设置潜水前先用 qq_wait_for_messages(timeoutMs=${preSleepMs}) 完成沉睡前观察；等待期间有人说话时查看 newMessages，判断不需要你参与即可收尾。`;
   }
 
+  // 「未设置唤醒条件」提醒的**并入版**：不再单独开一个回合。
+  // 单独开回合的代价在日志里很直白：那个回合要占 pendingWakeKeys 几十秒到几分钟，
+  // 期间到达的新消息一律被判忙丢进 pendingWakeReasons（现场 25 次暂存里有一半是它挡的），
+  // 而它几乎从不产出正文（「回合完成但无文本」里 4 条就是它）。
+  // 现在只挂一个标记 st.wakeReminderPendingAt，在下一次正常唤醒的提示词末尾附一段，
+  // 零额外回合、零额外判忙；真正的兜底交给 scheduleWakeReminderFallbackV2。
+  function wakeReminderTailV2() {
+    const preSleepMs = Math.max(0, Number(cfg.socialV2?.wake?.preSleepWaitMs) || 300000);
+    return `\n\n【收尾提醒】上一轮你还没做回合收尾。这一轮结束时记得调用 qq_set_wake_config 设置下一次唤醒条件（继续潜水多久、@/名字/关键词/提问/概率/指定成员等），或者用 qq_mark_read 表示你看过且决定不接——否则会话会停在「等不到任何唤醒」的静默态。设置潜水前先用 qq_wait_for_messages(timeoutMs=${preSleepMs}) 完成沉睡前观察。`;
+  }
+
+  const WAKE_REMINDER_FALLBACK_MS = 10 * 60 * 1000;
+
+  /**
+   * 提醒挂起后的兜底：若一直没有正常唤醒来消费这个标记，就补投一次独立提醒。
+   * 为什么还需要它：模型这一轮既没设唤醒条件、之后群里又再没人说话时，
+   * 会话会停在「sleepUntil 已过期、没有任何定时器」的状态 —— 那正是原来那个
+   * 提醒回合要防的「永眠」。挂起 + 兜底 = 平时省回合，极端情况仍然有人管。
+   */
+  function scheduleWakeReminderFallbackV2(key) {
+    const st = getSocialV2State(key);
+    if (st.wakeReminderFallbackTimer) return;
+    st.wakeReminderFallbackTimer = setTimeout(() => {
+      st.wakeReminderFallbackTimer = null;
+      if (!(Number(st.wakeReminderPendingAt) > 0)) return; // 已被某次正常唤醒取走
+      if (!isSessionAllowedInCurrentMode(key)) return;
+      if (isConversationBusyV2(key, st)) {
+        // 还在忙：等它空下来再补，别在忙的时候又塞一个回合。
+        scheduleWakeReminderFallbackV2(key);
+        return;
+      }
+      st.wakeReminderPendingAt = 0;
+      saveSocialV2State();
+      pendingWakeKeys.add(key);
+      armPendingWakeLease(key);
+      log(`[reserved2] ${key} 提醒挂起 10 分钟仍没有唤醒可并入，补投一次独立提醒`);
+      deliverPrompt(key, buildWakeReminderPromptV2(key)).then((result) => {
+        if (result && result.ok === false) {
+          pendingWakeKeys.delete(key);
+          disarmPendingWakeLease(key);
+        }
+      }).catch((error) => {
+        pendingWakeKeys.delete(key);
+        disarmPendingWakeLease(key);
+        log(`[reserved2] ${key} 唤醒提醒投递失败: ${error?.message ?? error}`);
+      });
+    }, WAKE_REMINDER_FALLBACK_MS);
+    st.wakeReminderFallbackTimer.unref?.();
+  }
+
   async function sendWakePromptV2(key, reason, options = {}) {
     // forceQuiet：操作者在面板上明确勾了「静默时段也发」。静默闸门是给自动行为用的，
     // 手动触发既然已经越过路由层的检查，这里就不能再拦一次（否则面板说"已触发"、
@@ -11988,7 +12064,16 @@ async function main() {
       }
     }
     // 选择性沉默：普通闲聊按 skipProbability 不回（@/名字/提问/私聊 已在内部绕过）。
-    if (shouldSilenceWakeV2(key, st, reason)) return;
+    // 沉默即「看完就走」：默认把这批消息标记为已读，不再留到下次真开口时补看。
+    // 想恢复旧行为（沉默的消息留未读、下次开口一起看）把 socialV2.silenceMarkRead 设成 false。
+    if (shouldSilenceWakeV2(key, st, reason)) {
+      if (cfg.socialV2?.silenceMarkRead !== false) {
+        const cleared = acknowledgeMessagesV2(st, null);
+        saveSocialV2State();
+        if (cleared > 0) log(`[reserved2] 选择性沉默 ${key}：${cleared} 条消息标记为已读，下次开口不再补看`);
+      }
+      return;
+    }
     // 不是主动搭话的唤醒：清掉可能残留的 proactive pending，避免普通回复被算成主动开口。
     if (reason !== 'proactiveCheck') st.proactiveWakePendingAt = 0;
     // 防重入：如果该会话已经有一个 DSH turn 在进行中（AI 正在思考/调用工具），
@@ -12066,7 +12151,14 @@ async function main() {
     saveSocialV2State();
     // 先把日记缓存备好，buildWakePromptV2 是同步的，拿的是缓存。
     await ensureDiaryInjection(key);
-    const promptText = buildWakePromptV2(key, reason);
+    let promptText = buildWakePromptV2(key, reason);
+    // 上一轮漏了收尾 -> 把提醒并进这一轮，而不是另开一个提醒回合（见 wakeReminderTailV2）。
+    if (Number(st.wakeReminderPendingAt) > 0) {
+      st.wakeReminderPendingAt = 0;
+      saveSocialV2State();
+      promptText += wakeReminderTailV2();
+      log(`[reserved2] ${key} 把上一轮漏掉的收尾提醒并入本轮唤醒`);
+    }
     if (shouldInjectDiaryV2(key, st)) noteDiaryInjectedV2(key, st);
     log(`[reserved2] 唤醒 ${key}（${reason}）`);
     const rollbackWakeTime = () => {
@@ -12289,6 +12381,8 @@ async function main() {
         return ok.length ? Array.from(new Set(ok)) : ['chat', 'diary'];
       })(),
       hookMinScore: int(raw.hookMinScore, 0, 10, HOOK_MIN_SCORE),
+      // 由头从哪些会话来：all = 群聊 + 和主人的私聊（默认）；group = 只群聊；current = 只读唤醒会话（1.2.0 老行为）。
+      hookSessions: ['all', 'group', 'current'].includes(raw.hookSessions) ? raw.hookSessions : 'all',
       // 天气：Open-Meteo 免 key，坐标默认东京（跟着角色世界观）。取不到就不提天气。
       weather: {
         enabled: raw.weather?.enabled !== false,
@@ -12386,6 +12480,40 @@ async function main() {
     return ids;
   }
 
+  /**
+   * 发说说时「她今天经历过哪些会话」。
+   *
+   * 以前只读唤醒用的那一个会话，而唤醒优先 owner 私聊 —— 结果说说只能从私聊里找由头，
+   * 群里聊过什么完全进不来（用户反馈的就是这个）。这里改成跨会话：当前模式允许的会话里，
+   * 近期有消息的都算，**群聊排在私聊前面**（群里的日常更像「今天发生过的事」）。
+   *
+   * @param {object} conf qzoneConf()
+   * @param {string} [wakeKey] 唤醒会话；hookSessions='current' 时只读它
+   * @returns {string[]} 会话 key，群聊在前、各自按最近活跃排序
+   */
+  function qzoneSessionKeys(conf, wakeKey = '') {
+    const mode = conf?.hookSessions ?? 'all';
+    if (mode === 'current') {
+      return wakeKey && isSessionAllowedInCurrentMode(wakeKey) ? [wakeKey] : [];
+    }
+    const groups = [];
+    const privates = [];
+    for (const [k, st] of socialV2.conversations) {
+      const list = Array.isArray(st?.recentMessages) ? st.recentMessages : [];
+      if (!list.length) continue;
+      if (!isSessionAllowedInCurrentMode(k)) continue;
+      if (String(k).startsWith('group:')) groups.push(k);
+      else if (mode !== 'group') privates.push(k);
+    }
+    const lastAt = (k) => {
+      const list = socialV2.conversations.get(k)?.recentMessages ?? [];
+      return Number(list[list.length - 1]?.time) || 0;
+    };
+    groups.sort((a, b) => lastAt(b) - lastAt(a));
+    privates.sort((a, b) => lastAt(b) - lastAt(a));
+    return [...groups, ...privates];
+  }
+
   /** 最近发过的说说签名：避免这次又挑到同一件事。 */
   function qzoneRecentSignatures() {
     const history = Array.isArray(qzoneState.history) ? qzoneState.history : [];
@@ -12406,35 +12534,53 @@ async function main() {
     const weather = await qzoneGetWeather(conf);
     const exclude = qzoneRecentSignatures();
     const sources = conf.hookSources;
+    // 由头的「会话视野」：跨会话（群聊优先），不再只读唤醒用的那个会话。
+    const sessionKeys = qzoneSessionKeys(conf, key);
     let chat = [];
     let diary = [];
     if (sources.includes('chat')) {
       try {
-        const st = getSocialV2State(key);
-        chat = collectChatHooks({
-          messages: st.recentMessages,
+        const sessions = sessionKeys
+          .map((k) => ({ key: k, messages: socialV2.conversations.get(k)?.recentMessages ?? [] }))
+          .filter((s) => Array.isArray(s.messages) && s.messages.length);
+        chat = collectChatHooksFromSessions({
+          sessions,
           dayStart,
           minScore: conf.hookMinScore,
           limit: HOOK_LIMIT,
           excludeSignatures: exclude
         });
+        const groupCount = sessions.filter((s) => String(s.key).startsWith('group:')).length;
+        const total = sessions.reduce((n, s) => n + s.messages.length, 0);
+        log(`[qzone] 由头·聊天：扫 ${sessions.length} 个会话（群 ${groupCount} / 私聊 ${sessions.length - groupCount}），${total} 条消息，挑出 ${chat.length} 条`);
       } catch (error) {
-        log(`[qzone] 读群聊由头失败 ${key}：${error?.message ?? error}`);
+        log(`[qzone] 读聊天由头失败（${sessionKeys.length} 个会话）：${error?.message ?? error}`);
       }
     }
     if (sources.includes('diary')) {
       try {
         const c = diaryCfg();
         const today = diaryLib.dayKey(now, c.daily.timezone);
-        const days = await diaryStore.listDays(diaryScopeKey(key), { months: 4 });
-        const picked = diaryLib.pickInjectable(days, {
+        // 日记按会话分本（scope=key 时每个会话一本）：各读一本再按天合并，群聊那本排前面。
+        const scopes = Array.from(new Set([...sessionKeys.map((k) => diaryScopeKey(k)), diaryScopeKey(key)]));
+        const lists = [];
+        for (const scope of scopes) {
+          try {
+            lists.push(await diaryStore.listDays(scope, { months: 4 }));
+          } catch (error) {
+            log(`[qzone] 读日记失败 ${scope}：${error?.message ?? error}`);
+          }
+        }
+        const merged = mergeDiaryDays(lists);
+        const picked = diaryLib.pickInjectable(merged, {
           days: Math.max(1, Number(c.injectDays) || 3),
           maxChars: 1500,
           today
         });
         diary = collectDiaryHooks({ picked, minScore: conf.hookMinScore, limit: HOOK_LIMIT, excludeSignatures: exclude });
+        log(`[qzone] 由头·日记：${scopes.length} 本，${merged.length} 天，挑出 ${diary.length} 条`);
       } catch (error) {
-        log(`[qzone] 读日记由头失败 ${key}：${error?.message ?? error}`);
+        log(`[qzone] 读日记由头失败：${error?.message ?? error}`);
       }
     }
     const hooks = collectHooks({ chat, diary, sources, limit: HOOK_LIMIT, excludeSignatures: exclude });
@@ -12464,6 +12610,7 @@ async function main() {
     return {
       hooks,
       hookBlock: formatHookBlock(hooks, { maxLines: HOOK_LIMIT }),
+      chatSessions: sessionKeys,
       clock,
       slot,
       weather,
@@ -12572,6 +12719,8 @@ async function main() {
       // 记下这条是「因为什么」发的：面板和日志里能追溯，也方便判断由头是不是在重复。
       hook: pendHook ? String(pendHook.text ?? '').slice(0, 120) : '',
       hookSource: pendHook ? String(pendHook.source ?? '') : '',
+      // 群聊 / 私聊 / 日记：面板上一眼看出这条由头是从哪儿来的。
+      hookLabel: pendHook ? hookLabel({ source: pendHook.source, session: pendHook.session }) : '',
       clock: String(qzoneState.pendingClock ?? ''),
       // 地点只记 id + 名字：30 天去重靠它，「哪儿都没去」不记账。
       place: placeHit.place ? { id: placeHit.place.id, name: placeHit.place.name } : null,
@@ -12608,6 +12757,7 @@ async function main() {
       quietUntil: quiet.until ?? null,
       // 可观测：上一条是「因为什么」发的 + 地点池状态 + 这一次算出来的上下文（面板用来显示）。
       lastHook: String(lastRec?.hook ?? ''),
+      lastHookLabel: String(lastRec?.hookLabel ?? ''),
       lastHookSource: String(lastRec?.hookSource ?? ''),
       lastClock: String(lastRec?.clock ?? ''),
       lastPlace: lastRec?.place?.name ? String(lastRec.place.name) : String(lastRec?.placeWritten ?? ''),
@@ -12616,6 +12766,7 @@ async function main() {
         text: String(h?.text ?? '').slice(0, 160),
         hook: String(h?.hook ?? ''),
         hookSource: String(h?.hookSource ?? ''),
+        hookLabel: String(h?.hookLabel ?? ''),
         clock: String(h?.clock ?? ''),
         place: h?.place?.name ? String(h.place.name) : '',
         placeWritten: String(h?.placeWritten ?? '')
@@ -12629,6 +12780,11 @@ async function main() {
             at: Number(qzonePending.at ?? 0),
             hooks: (qzonePending.ctx?.hooks ?? []).length,
             hook: String(qzonePending.ctx?.hooks?.[0]?.text ?? '').slice(0, 120),
+            // 由头来自群聊还是私聊；chatSessions 是这次实际扫过的会话数（含群/私聊）。
+            hookLabel: hookLabel(qzonePending.ctx?.hooks?.[0] ?? null),
+            hookSource: String(qzonePending.ctx?.hooks?.[0]?.source ?? ''),
+            hookSession: String(qzonePending.ctx?.hooks?.[0]?.session ?? ''),
+            chatSessions: (qzonePending.ctx?.chatSessions ?? []).length,
             clock: String(qzonePending.ctx?.clock ?? ''),
             weather: qzonePending.ctx?.weather ? String(qzonePending.ctx.weather.text ?? '') : '',
             places: (qzonePending.ctx?.places ?? []).map((p) => String(p.name))
@@ -12708,7 +12864,8 @@ async function main() {
       scheduleNextQzone(conf);
       return;
     }
-    // 真发：挑一个允许的会话来唤醒模型（优先 owner 私聊，其次第一个群）
+    // 真发：挑一个允许的会话来唤醒模型（优先 owner 私聊——发说说不会在群里冒泡，私聊更安静）
+    // 注意：唤醒会话**只是令牌和工具调用的落点**，由头是跨会话采集的（见 qzoneSessionKeys）。
     const ownerKey = cfg.ownerQQ ? `private:${cfg.ownerQQ}` : '';
     const groupKey = Array.isArray(cfg.allow?.groups) && cfg.allow.groups.length ? `group:${cfg.allow.groups[0]}` : '';
     const key = [ownerKey, groupKey].find((k) => k && isSessionAllowedInCurrentMode(k)) || '';
@@ -12898,7 +13055,7 @@ async function main() {
   /**
    * 选择性沉默（旧「社交模式」的 skipProbability 搬到 reserved2）：
    * 普通闲聊（概率唤醒 / 关键词唤醒）按概率不回；@、叫名字、提问、指定成员、私聊永远绕过。
-   * 沉默不清未读——消息留在缓冲区，下次真开口时一起看到。
+   * 默认沉默即视为已读（socialV2.silenceMarkRead=false 时保留旧行为：消息留在缓冲区，下次真开口时一起看到）。
    */
   function shouldSilenceWakeV2(key, st, reason) {
     if (cfg.socialV2?.enabled === false) return false;
@@ -12922,7 +13079,7 @@ async function main() {
     if (Math.random() >= skipProb) return false;
     st.silencedWakeCount = (Number(st.silencedWakeCount) || 0) + 1;
     saveSocialV2State();
-    log(`[reserved2] 选择性沉默 ${key}（${reason}，skip=${skipProb.toFixed(2)}），消息留在未读等下次一起看`);
+    log(`[reserved2] 选择性沉默 ${key}（${reason}，skip=${skipProb.toFixed(2)}）`);
     return true;
   }
 
@@ -13081,10 +13238,28 @@ async function main() {
    */
   function replayPendingWakeReasonsV2(key) {
     const st = getSocialV2State(key);
-    if (!Array.isArray(st.pendingWakeReasons) || !st.pendingWakeReasons.length) return null;
-    const item = st.pendingWakeReasons.shift();
-    if (!item || typeof item !== 'object') return null;
-    if (isTimerWakeReason(item.reason)) {
+    const queue = Array.isArray(st.pendingWakeReasons) ? st.pendingWakeReasons : [];
+    if (!queue.length) return null;
+    // 一次把队列取空，分两类处理：
+    //   · 定时器类：同类只补排一次（补两次只会白开一个回合）；
+    //   · 消息类  ：合并成**一次**补发。原来每次只 shift 队首一条最老的 reason，
+    //     于是一个回合只能消化掉「最早的那个原因」，新消息又不断入队 —— 补发永远
+    //     追在队列屁股后面（现场日志里补发 seq129 时队列已经排到 seq137）。
+    //     可一个回合本来就能读到全部未读，按条补 8 次和合并补 1 次结果一样，
+    //     却要多跑 7 个回合、多 7 次判忙、多 7 次「未设置唤醒条件」提醒。
+    st.pendingWakeReasons = [];
+    const timerItems = [];
+    const msgItems = [];
+    for (const item of queue) {
+      if (!item || typeof item !== 'object') continue;
+      if (isTimerWakeReason(item.reason)) timerItems.push(item);
+      else msgItems.push(item);
+    }
+    const seenTimer = new Set();
+    for (const item of timerItems) {
+      const timerBase = String(item.reason ?? '').split(':')[0];
+      if (seenTimer.has(timerBase)) continue;
+      seenTimer.add(timerBase);
       if (item.reason === 'timeout') {
         log(`[reserved2] ${key} 补收繁忙期间到期的潜水定时器`);
         setupSleepTimerV2(key);
@@ -13111,16 +13286,25 @@ async function main() {
         log(`[reserved2] ${key} 补发繁忙期间积压的唤醒：${item.reason}`);
         scheduleWakeV2(key, item.reason);
       }
-      return { reason: item.reason, action: 'timer' };
     }
-    const stillRelevant = Array.isArray(st.unread) && st.unread.some((m) => m && Number(m.seq) >= Number(item.seq));
+    if (!msgItems.length) return timerItems.length ? { reason: timerItems[0].reason, action: 'timer' } : null;
+    // 合并：优先级最高的原因当代表（同优先级取最新 seq），只补发一次。
+    const best = msgItems.slice().sort((a, b) => {
+      const pa = wakePriorityV2(a.reason);
+      const pb = wakePriorityV2(b.reason);
+      if (pb !== pa) return pb - pa;
+      return Number(b.seq || 0) - Number(a.seq || 0);
+    })[0];
+    const oldestSeq = msgItems.reduce((min, it) => Math.min(min, Number(it.seq) || 0), Number.MAX_SAFE_INTEGER);
+    const stillRelevant = Array.isArray(st.unread) && st.unread.some((m) => m && Number(m.seq) >= oldestSeq);
+    const mergedNote = msgItems.length > 1 ? `（合并 ${msgItems.length} 条，最早 seq${oldestSeq}）` : '';
     if (stillRelevant) {
-      log(`[reserved2] ${key} 补发繁忙期间积压的唤醒：${item.reason}@seq${item.seq}`);
-      scheduleWakeV2(key, item.reason);
-      return { reason: item.reason, action: 'replayed' };
+      log(`[reserved2] ${key} 补发繁忙期间积压的唤醒：${best.reason}@seq${best.seq}${mergedNote}`);
+      scheduleWakeV2(key, best.reason);
+      return { reason: best.reason, action: 'replayed', merged: msgItems.length };
     }
-    log(`[reserved2] ${key} 繁忙期间唤醒 ${item.reason}@seq${item.seq} 已被当前回合处理，跳过补发`);
-    return { reason: item.reason, action: 'skipped' };
+    log(`[reserved2] ${key} 繁忙期间唤醒（${msgItems.length} 条，最早 seq${oldestSeq}）已被当前回合处理，跳过补发`);
+    return { reason: best.reason, action: 'skipped', merged: msgItems.length };
   }
 
   function setupSleepTimerV2(key) {
@@ -13296,6 +13480,10 @@ async function main() {
     if (st.rateLimitRetryTimer) {
       clearTimeout(st.rateLimitRetryTimer);
       st.rateLimitRetryTimer = null;
+    }
+    if (st.wakeReminderFallbackTimer) {
+      clearTimeout(st.wakeReminderFallbackTimer);
+      st.wakeReminderFallbackTimer = null;
     }
     if (Array.isArray(st.pendingWakeReasons)) st.pendingWakeReasons.length = 0;
   }
@@ -13505,7 +13693,10 @@ async function main() {
 
     // 二代仿真模式（reserved2）：唤醒调度
     if (currentMode === 'reserved2') {
-      const sender = kind === 'group' ? (event.sender?.card || event.sender?.nickname || String(event.user_id)) : '私聊';
+      // 私聊以前把 sender 写成固定字面量「私聊」，模型因此永远分不清是谁在说话。
+      // 群名片 → 昵称 → QQ 号逐级兜底，三者都没有才退回「私聊」。
+      const senderName = event.sender?.card || event.sender?.nickname || '';
+      const sender = senderName || (event.user_id ? String(event.user_id) : '私聊');
       appendSocialV2Message(key, sender, textContent, plainContent, quoteTargetIsSelf, isOwner, event.message_id ?? event.msg_id ?? null, mediaList, event.user_id ?? null, extractForwardIds(event.message ?? []));
       // 二代同样收集群聊黑话学习素材（AI 自主提交之外，桥接仍自动提取高频陌生词）
       if (kind === 'group') feedSlangWindow(key, sender, plainContent);
@@ -13549,7 +13740,9 @@ async function main() {
 
     // 仿真群友模式：reserved 走状态机（观望/活跃/试探/退场）
     if (isSocialEnabled()) {
-      const sender = kind === 'group' ? (event.sender?.card || event.sender?.nickname || String(event.user_id)) : '私聊';
+      // 同 reserved2：私聊也保留真实昵称，别把发送者写成「私聊」。
+      const senderName = event.sender?.card || event.sender?.nickname || '';
+      const sender = senderName || (event.user_id ? String(event.user_id) : '私聊');
       appendRecentMessage(key, sender, textContent, plainContent, quoteTargetIsSelf, isOwner, mediaList, messageRef); // AI 始终感知
       const st = socialState(key);
 
@@ -14156,13 +14349,27 @@ async function main() {
               if (hadPendingWake) {
                 pendingWakeKeys.delete(key);
                 disarmPendingWakeLease(key);
+                // 看过即已读：这一轮唤醒已经把未读内联给模型了，回合正常结束、模型却没
+                // 自己调 qq_mark_read 的话，就把水位推到它实际看过的最高一条。
+                // 不这么做的话未读只会在队列里越堆越多（线上实测两小时堆到 27 条），
+                // 下一轮又把更老的消息塞回去，形成「每次都翻旧账」的循环。
+                // 用 modelSeenSeqs 的最高 seq 当水位（不是全清）：回合进行期间新到达的
+                // 消息 seq 更大，不会被误标已读，仍会正常触发下一轮唤醒。
+                if (!markReadCalledKeys.has(key)) {
+                  const stSeen = getSocialV2State(key);
+                  const seenSeqs = [...(stSeen.modelSeenSeqs || [])].filter((seq) => Number.isSafeInteger(seq) && seq > 0);
+                  const maxSeen = seenSeqs.length ? Math.max(...seenSeqs) : 0;
+                  const cleared = maxSeen > 0 ? acknowledgeMessagesV2(stSeen, maxSeen) : 0;
+                  if (cleared > 0) {
+                    saveSocialV2State();
+                    log(`[reserved2] ${key} 回合结束自动已读 ${cleared} 条（模型未主动标记，已看到 seq${maxSeen}）`);
+                  }
+                }
               }
               // 繁忙期间被暂存的唤醒原因：当前 turn 结束后补一次（定时器类与消息类语义不同，
               // 详见 replayPendingWakeReasonsV2 的注释）。
               // 顺序很关键：必须夹在「清掉在途标记」之后、「未设置唤醒条件提醒」之前。
-              // 提醒分支会把 key 重新加回 pendingWakeKeys 并再投一个回合；补发若排在它后面，
-              // 就会立刻撞上自己刚留下的忙碌标记 —— 打出一对「补发 → 又暂存」的空转日志，
-              // 还会白白消耗一次唤醒额度（现场 73 次暂存里 68 次就是这么来的）。
+              // 提醒若排在前面重新占住 pendingWakeKeys，补发就会立刻撞上它刚留下的忙碌标记。
               replayPendingWakeReasonsV2(key);
               if (hadPendingWake) {
                 if (wakeConfigUpdatedKeys.has(key) || markReadCalledKeys.has(key)) {
@@ -14170,27 +14377,29 @@ async function main() {
                   wakeConfigUpdatedKeys.delete(key);
                   markReadCalledKeys.delete(key);
                   wakeConfigMissCount.delete(key);
+                  // 本轮已经收尾，之前挂起的提醒没必要再并进去了。
+                  const stDone = getSocialV2State(key);
+                  if (Number(stDone.wakeReminderPendingAt) > 0) {
+                    stDone.wakeReminderPendingAt = 0;
+                    saveSocialV2State();
+                  }
                 } else {
                   const currentMiss = (wakeConfigMissCount.get(key) ?? 0) + 1;
                   const maxReminders = Number(cfg.socialV2?.wake?.maxWakeConfigReminders) || 2;
                   if (currentMiss < maxReminders) {
                     wakeConfigMissCount.set(key, currentMiss);
-                    pendingWakeKeys.add(key);
-                    armPendingWakeLease(key);
-                    deliverPrompt(key, buildWakeReminderPromptV2(key)).then((result) => {
-                      if (result && result.ok === false) {
-                        pendingWakeKeys.delete(key);
-                        disarmPendingWakeLease(key);
-                      }
-                    }).catch((error) => {
-                      pendingWakeKeys.delete(key);
-                      disarmPendingWakeLease(key);
-                      log(`[reserved2] ${key} 唤醒提醒投递失败: ${error?.message ?? error}`);
-                    });
-                    log(`[reserved2] ${key} 未设置唤醒条件，发送提醒 (${currentMiss}/${maxReminders})`);
+                    // 不再另开提醒回合：只挂个标记，等下一次正常唤醒把它并进提示词末尾。
+                    // （原来的做法会占住 pendingWakeKeys 几十秒到几分钟，把期间到达的新消息
+                    //  全挡成「会话繁忙，暂存」——现场 25 次暂存里有一半是它造成的。）
+                    const stRm = getSocialV2State(key);
+                    stRm.wakeReminderPendingAt = Number(stRm.wakeReminderPendingAt) > 0 ? stRm.wakeReminderPendingAt : Date.now();
+                    saveSocialV2State();
+                    scheduleWakeReminderFallbackV2(key);
+                    log(`[reserved2] ${key} 未设置唤醒条件，提醒已挂起，并入下次唤醒 (${currentMiss}/${maxReminders})`);
                   } else {
                     const st = getSocialV2State(key);
                     st.wakeConfig = defaultWakeConfigV2();
+                    st.wakeReminderPendingAt = 0;
                     saveSocialV2State();
                     log(`[reserved2] ${key} 连续未设置唤醒条件，已重置为默认唤醒配置`);
                   }
@@ -14336,6 +14545,17 @@ async function main() {
                   } else {
                     log(`[reserved2] AI 内部输出（不自动转发）(${key}): ${plain.slice(0, 80)}`);
                     appendActivity(`${key} [reserved2] AI 内部输出：${plain.slice(0, 80)}${plain.length > 80 ? '…' : ''}`);
+                    // 在会话历史里把这段正文标成「未发送」，免得模型下一轮以为自己已经说过了。
+                    // 只有 standalone 后端有这个方法；DSH 后端没有就跳过。
+                    if (typeof api.sessions?.markTurnUnsent === 'function') {
+                      try {
+                        const res = await api.sessions.markTurnUnsent({ sessionId: frame.sessionId, turn: frame.event?.data?.turn });
+                        const marked = Number(res?.result?.value?.marked) || 0;
+                        if (marked) log(`[reserved2] ${key} 已在历史里把 ${marked} 段正文标为未发送`);
+                      } catch (error) {
+                        log(`[reserved2] 标记未发送失败 (${key}): ${error?.message ?? error}`);
+                      }
+                    }
                   }
                 } else {
                   if (shouldBlockSilentReply(key)) {

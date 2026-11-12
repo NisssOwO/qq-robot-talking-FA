@@ -1950,6 +1950,14 @@ qzoneView.innerHTML = head('QZONE', '空间', '到点让她自己发一条说说
             <input type="checkbox" id="qz-hook-diary" checked>
             <span class="choice-txt"><b>记忆日记</b>前些天她自己记下来的事</span>
           </label>
+          <div style="margin-top:6px">
+            <select id="qz-hook-sessions" style="width:100%">
+              <option value="all">群聊 + 和你的私聊（推荐）</option>
+              <option value="group">只看群聊</option>
+              <option value="current">只看发说说时唤醒的那个会话</option>
+            </select>
+          </div>
+          <div class="hint">由头从哪些会话来。默认把当天所有允许的会话都扫一遍（群聊优先），不再只读私聊或某一个会话</div>
           <div class="hint">两个都不勾 = 找不到由头，等于把「没有由头就不发」一直触发</div>
         </div>
         <div class="field">
@@ -2118,6 +2126,7 @@ function qzFill(st) {
   if ($('qz-hook-chat')) $('qz-hook-chat').checked = hs.includes('chat');
   if ($('qz-hook-diary')) $('qz-hook-diary').checked = hs.includes('diary');
   if ($('qz-hook-score')) $('qz-hook-score').value = c.hookMinScore ?? 2;
+  if ($('qz-hook-sessions')) $('qz-hook-sessions').value = ['all', 'group', 'current'].includes(c.hookSessions) ? c.hookSessions : 'all';
   const wc = c.weather || {};
   if ($('qz-weather-on')) $('qz-weather-on').checked = wc.enabled !== false;
   if ($('qz-weather-lat')) $('qz-weather-lat').value = wc.latitude ?? 35.68;
@@ -2160,7 +2169,7 @@ function qzFill(st) {
     const bits = [];
     bits.push(st.quiet ? '现在是静默时段，到点会自动跳过。' : '到点她自己发一条，只在非静默时段。');
     if (st.lastError === 'no-hook') bits.push('最近一次没找到由头，跳过了。');
-    else if (st.lastHook) bits.push('上一条的由头：' + String(st.lastHook).slice(0, 42));
+    else if (st.lastHook) bits.push('上一条的由头' + (st.lastHookLabel ? '（' + st.lastHookLabel + '）' : '') + '：' + String(st.lastHook).slice(0, 42));
     if (st.places && st.places.enabled && !st.places.ready) bits.push('（地点池没读到，已退化成「哪儿都没去」）');
     $('qz-sub').textContent = bits.join(' ');
   }
@@ -2213,6 +2222,7 @@ async function saveQzone() {
       return picked.length ? picked : ['chat', 'diary'];
     })(),
     hookMinScore: Number($('qz-hook-score')?.value) || 0,
+    hookSessions: $('qz-hook-sessions')?.value || 'all',
     weather: {
       enabled: !!$('qz-weather-on')?.checked,
       latitude: Number($('qz-weather-lat')?.value) || 35.68,

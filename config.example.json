@@ -304,6 +304,7 @@
       "imageMode": "none",
       "requireHook": true,
       "hookSources": ["chat", "diary"],
+      "hookSessions": "all",
       "hookMinScore": 2,
       "weather": {
         "enabled": true,

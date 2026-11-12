@@ -130,6 +130,22 @@ export function createToolRegistry({ log = () => {} } = {}) {
     return cachedTools;
   }
 
+  /**
+   * MCP SDK 默认请求超时 60 秒。qq_wait_for_messages 这类长轮询工具会按 timeoutMs
+   * 等上好几分钟（沉睡前观察是 300000），被 60 秒切断后模型收不了尾。
+   * 所以按调用参数里的 timeoutMs / quietMs 放宽客户端超时，留 30 秒余量，最多 13 分钟
+   * （MCP 服务端那边对这类请求的上限是 725000ms）。
+   */
+  function callTimeoutMs(name, args) {
+    const DEFAULT_MS = 60000;
+    const MAX_MS = 780000;
+    // qq_wait_for_messages 不传 timeoutMs 时服务端默认等 30 秒，再加静默期也可能超过 60 秒。
+    const wait = Number(args?.timeoutMs) || (name === 'qq_wait_for_messages' ? 30000 : 0);
+    if (!Number.isFinite(wait) || wait <= 0) return DEFAULT_MS;
+    const quiet = Math.max(Number(args?.quietMs) || 0, 10000);
+    return Math.min(MAX_MS, Math.max(DEFAULT_MS, wait + quiet + 30000));
+  }
+
   /** @returns {Promise<{text: string, isError: boolean, images: Array<{mimeType: string, data: string}>}>} */
   async function call(name, args) {
     const serverName = owner.get(name);
@@ -146,7 +162,7 @@ export function createToolRegistry({ log = () => {} } = {}) {
       return { text: `工具进程启动失败：${error?.message ?? error}`, isError: true, images: [] };
     }
     try {
-      const result = await c.callTool({ name, arguments: args ?? {} });
+      const result = await c.callTool({ name, arguments: args ?? {} }, undefined, { timeout: callTimeoutMs(name, args) });
       const isError = result?.isError === true;
       return { text: resultText(result), isError, images: resultImages(result) };
     } catch (error) {
