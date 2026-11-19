@@ -19,6 +19,7 @@ import { SnowLumaWebSocketClient, text } from '@snowluma/sdk';
 import { NodeApiClient, unwrap, createTurnCollector, discoverDshLaunchToken } from './dsh-client.js';
 import { createBackend } from './backend/contract.mjs';
 import { clearFailedWakeTurn } from './turn-outcome.mjs';
+import { planAuditIsolation } from './audit-recovery-v2.js';
 import { mdToPlain, splitForQQ, truncateText, truncateTextTail } from './md-to-plain.js';
 import { SENSITIVE_RE } from './sensitive.js';
 import { looksLikeUnfinished } from './v2-wait.js';
@@ -9623,6 +9624,9 @@ async function main() {
               // 加载时也按已知字段过滤：旧状态文件里可能残留任意键（见 WAKE_TRIGGER_KEYS）。
               triggers: pickWakeTriggersV2((val.wakeConfig?.triggers) ?? {}, defaultWc.triggers)
             },
+            auditRecovery: val.auditRecovery?.id ? val.auditRecovery : null,
+            auditAwaitingNew: !!val.auditAwaitingNew,
+            auditLastSubmittedSeq: Number(val.auditLastSubmittedSeq) || 0,
             recentMessages: Array.isArray(val.recentMessages) ? val.recentMessages : [],
             unread: Array.isArray(val.unread) ? val.unread : [],
             lastWakeReason: String(val.lastWakeReason ?? ''),
@@ -9731,6 +9735,9 @@ async function main() {
       const obj = { paused: socialV2.paused, conversations: Object.create(null) };
       for (const [key, st] of socialV2.conversations) {
         obj.conversations[key] = {
+          auditRecovery: st.auditRecovery ?? null,
+          auditAwaitingNew: !!st.auditAwaitingNew,
+          auditLastSubmittedSeq: st.auditLastSubmittedSeq || 0,
           wakeConfig: st.wakeConfig,
           recentMessages: st.recentMessages.slice(-200),
           unread: st.unread.slice(-100),
@@ -9767,9 +9774,35 @@ async function main() {
         };
       }
       atomicWriteJson(SOCIAL_V2_FILE, obj);
+      return true;
     } catch (error) {
       log('保存 socialV2 状态失败:', error?.message ?? error);
+      return false;
     }
+  }
+
+  function applyAuditRecoveryV2(key, recovery) {
+    if (!key || !recovery?.id) return false;
+    const st = getSocialV2State(key);
+    const plan = planAuditIsolation(st, recovery);
+    if (!plan) return false;
+    const safeKey = crypto.createHash('sha256').update(String(key)).digest('hex').slice(0, 16);
+    const safeId = String(recovery.id).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const archive = path.join(STATE_DIR, 'audit-recovery', `${safeKey}-${safeId}.json`);
+    atomicWriteJson(archive, { key, ...plan.archive });
+    const previous = Object.fromEntries(Object.keys(plan.patch).map(k => [k, st[k]]));
+    Object.assign(st, plan.patch);
+    if (!saveSocialV2State()) {
+      Object.assign(st, previous);
+      throw new Error(`审核隔离状态保存失败 (${key})`);
+    }
+    // 不把失败片段标成已读；原文已留档。仅阻止旧队列、旧记忆再进入模型。
+    for (const field of ['wakeReminderFallbackTimer', 'pendingWakeTimer', 'replyCheckTimer']) {
+      if (st[field]) clearTimeout(st[field]);
+      st[field] = null;
+    }
+    log(`审核自动恢复 ${key}：隔离至 #${plan.cutoff}，保留 ${st.unread.length} 条后续未读；现场 ${archive}`);
+    return true;
   }
 
   // ── 二代仿真：操作者预写的「初始提示词」（每个会话一份，只在首次唤醒时注入） ──────
@@ -9989,6 +10022,7 @@ async function main() {
 
   /** 拼出这一轮要注入的日记文本（带 20 秒缓存，唤醒频繁时别反复读盘）。 */
   async function ensureDiaryInjection(key) {
+    if (getSocialV2State(key).auditRecovery) return '';
     const c = diaryCfg();
     if (!c.enabled || !c.inject) return '';
     const cached = diaryInjectCache.get(key);
@@ -10008,6 +10042,7 @@ async function main() {
   }
 
   function diaryInjectionText(key) {
+    if (getSocialV2State(key).auditRecovery) return '';
     return diaryInjectCache.get(key)?.text || '';
   }
 
@@ -10653,17 +10688,25 @@ async function main() {
       }
       throw error;
     }
+    if (api.sessions.auditStatus) {
+      const status = api.sessions.auditStatus({ sessionId });
+      if (status?.blocked) throw new Error('审核现场尚未可靠留档，暂缓投递新请求');
+      if (status?.recovery) applyAuditRecoveryV2(key, status.recovery);
+    }
     let wakeState;
     let wakeToken;
     let wakeSnapshot;
+    let submittedSeq = 0;
     if (opts.wakeReason) {
       if (wakeBlocked()) return skipWake();
       // Build only after session creation: retries may rotate the token, and an
       // offline queue may have received more messages since this wake was queued.
       wakeState = getSocialV2State(key);
+      if (wakeState.auditAwaitingNew && wakeState.unread.length === 0) return skipWake();
       wakeToken = wakeState.agentToken;
       promptText = buildWakePromptV2(key, opts.wakeReason);
       wakeSnapshot = buildWakeSnapshotV2(key);
+      submittedSeq = wakeState.lastUnreadSeq || 0;
       if (wakeSnapshot) {
         promptText += `\n\n【本次消息快照】\n${JSON.stringify(wakeSnapshot)}\n字段说明：sender 是发言人名字；isSelf=true 表示这条是你自己发的（sender 就是你）；isOwner=true 表示管理员（你的制作人）；isSelf 和 isOwner 都为 false 才是别人。\n以上消息已提供，无需重复查询；partial=true 时用 qq_get_unread_messages(afterSeq=readThroughSeq) 继续读取。先处理当前消息；回复前如需确认后续补充，用 qq_wait_for_messages(purpose="reply") 补足短静默，已安静够久会立即返回，不要先长等。收尾只确认你已处理的 readThroughSeq（本地 seq，非 QQ messageId），传给 qq_mark_read 或 qq_set_wake_config 的 throughSeq；新到消息留待处理。`;
       }
@@ -10677,6 +10720,10 @@ async function main() {
     if (!isCurrentSession(key, sessionId)) throw new Error('投递前会话已重置或权限已变化');
     if (opts.farewell) social.exitingSessions.add(sessionId);
     let accepted;
+    if (wakeState) {
+      wakeState.auditLastSubmittedSeq = Math.max(wakeState.auditLastSubmittedSeq || 0, submittedSeq);
+      saveSocialV2State();
+    }
     try {
       accepted = await api.sessions.prompt({ sessionId, mode: 'queue', content, system: roleCardForSystem() });
     } catch (error) {
@@ -11673,6 +11720,11 @@ async function main() {
   }
 
   function noteModelMessagesV2(st, messages) {
+    const exposed = Math.max(st.auditLastSubmittedSeq || 0, ...messages.map(m => Number(m?.seq) || 0));
+    if (exposed > (st.auditLastSubmittedSeq || 0)) {
+      st.auditLastSubmittedSeq = exposed;
+      saveSocialV2State();
+    }
     // Bound receipts by the actual unread buffer; historical/self messages need no receipt.
     const unread = new Set(st.unread.map((m) => m.seq));
     st.modelSeenSeqs = new Set([...st.modelSeenSeqs || []].filter((seq) => unread.has(seq)));
@@ -14176,6 +14228,10 @@ async function main() {
           // session/event 通道 —— 否则桥接会把早已结束的回合当成新回合去发 QQ 回复。
           if (frame.type === 'session/snapshot') {
             recordSessionSnapshot(frame.sessionId, frame.snapshot);
+            const recoveryKey = reverse.get(frame.sessionId);
+            if (recoveryKey && isCurrentSession(recoveryKey, frame.sessionId)) {
+              applyAuditRecoveryV2(recoveryKey, frame.snapshot?.auditRecovery);
+            }
             continue;
           }
           if (frame.type === 'session/event') {
@@ -14217,6 +14273,14 @@ async function main() {
             }
             // 追踪当前 turn 是否成功调用过 MCP 发送类工具：
             if (!isCurrentSession(key, frame.sessionId)) continue;
+            const recovery = frame.event.data?.auditRecovery ?? frame.event.data?.reason?.auditRecovery;
+            if (recovery) applyAuditRecoveryV2(key, recovery);
+            if (frame.event.type === 'turn/end' && frame.event.data?.reason?.audit) {
+              clearFailedWakeTurn({ reason: frame.event.data.reason }, key, {
+                pendingWakeKeys, disarmPendingWakeLease, wakeConfigUpdatedKeys, markReadCalledKeys, wakeConfigMissCount
+              });
+              if (recovery) setTimeout(() => replayPendingWakeReasonsV2(key), 0);
+            }
             // 只有“发送成功”才跳过自动转发；如果工具调用失败，仍允许 AI 的文本正常发出。
             if (frame.event.type === 'turn/start') {
               sendToolSucceededSessions.delete(frame.sessionId);
@@ -14331,17 +14395,16 @@ async function main() {
                 continue;
               }
               if (failedTurn) {
-                // Preserve unread messages and queued wake reasons for owner review/new input.
-                // Never remind, auto-replay, or forward partial assistant output after failure.
-                // 内容审核拦停的会话：模型不会再回话，得让群里知道原因，否则看起来像死机。
-                if (ended?.reason?.audit && ended?.reason?.notify) {
-                  const [nk, nid] = String(key).split(':');
-                  void onebotSend(nk, nid, '我这边卡住了：刚才那段内容被服务商审核挡下来了，我先停在这儿等你处理。面板 →「会话历史」里能看到这一段，删掉几句再点保存就好。')
-                    .catch((e) => log(`[standalone] 审核暂停通知发送失败（${key}）：${e?.message ?? e}`));
-                }
-                log(`[standalone] 失败回合已停止自动后续处理 (${key})：${ended.reason.apiCode || ended.reason.code || 'turn_failed'}`);
-                appendActivity(`${key} 模型回合失败，未自动重试；请检查脱敏诊断`);
+                log(`[standalone] 失败回合已结束 (${key})：${ended.reason.apiCode || ended.reason.code || 'turn_failed'}`);
+                appendActivity(ended.reason.recovered
+                  ? `${key} 审核失败片段已留档隔离，自动等待后续新消息`
+                  : `${key} 模型回合失败，未自动重试；请检查脱敏诊断`);
                 continue;
+              }
+              const recoveredState = getSocialV2State(key);
+              if (recoveredState.auditAwaitingNew) {
+                recoveredState.auditAwaitingNew = false;
+                saveSocialV2State();
               }
               // reserved2 防遗忘：每次唤醒回合结束时，若 AI 没有调用 qq_set_wake_config 设置下一次唤醒条件，
               // 则发送提醒；连续未设置达到上限后重置为默认唤醒配置。静默/后台提醒回合已在上方 continue，不触发。

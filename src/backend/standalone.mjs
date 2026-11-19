@@ -93,7 +93,7 @@ function parseToolArgs(raw) {
 
 export function createStandaloneBackend(cfg, { log = () => {}, toolRegistry } = {}) {
   const llm = cfg?.llm ?? {};
-  const stateDir = path.join(ROOT, cfg?.stateDir ? String(cfg.stateDir) : 'state', 'standalone');
+  const stateDir = path.resolve(ROOT, cfg?.stateDir ? String(cfg.stateDir) : 'state', 'standalone');
   const sessionsDir = path.join(stateDir, 'sessions');
   const metaFile = path.join(stateDir, 'meta.json');
   const settingsFile = path.join(stateDir, 'settings.json');
@@ -160,25 +160,29 @@ export function createStandaloneBackend(cfg, { log = () => {}, toolRegistry } = 
     return code === 'data_inspection_failed' || /Input text data may contain inappropriate content/i.test(msg);
   }
 
-  /** 审核拦截前先把会话原样备份，出事能翻回来。 */
-  function backupSessionFile(sessionId) {
-    const file = sessionFile(sessionId);
-    const target = file + '.bak-' + Date.now();
-    try { fs.copyFileSync(file, target); return path.basename(target); } catch { return ''; }
-  }
-
-  /**
-   * 收缩到能过审的体量：只留最近几条、摘要清空。
-   * 不试着「让模型判断哪句该删」——那次请求自己也会被拦。
-   */
-  function shrinkForAuditRetry(s) {
-    const from = s.messages.length;
-    const keep = Math.max(4, Math.min(from, 6));
-    const msgs = s.messages.slice(-keep);
-    while (msgs.length > 1 && msgs[0].role === 'tool') msgs.shift();
-    s.messages = msgs;
+  /** 先可靠留档，再移出活动上下文；不探测、不重放被审核拒绝的请求。 */
+  function isolateAuditContext(s, lastError, { legacy = false } = {}) {
+    const at = legacy ? (Date.parse(s.auditBlocked?.at) || Number(s.auditBlocked?.at) || Date.now()) : Date.now();
+    const id = newId('audit');
+    const archive = path.join(stateDir, 'audit-recovery', `${s.id}-${id}.json`);
+    // 包含工具调用与结果，供检查已执行动作；不把这些内容重新注入模型。
+    writeJsonFile(archive, {
+      sessionId: s.id, at, lastError, legacy,
+      messages: s.messages, summary: s.summary ?? '', auditBlocked: s.auditBlocked ?? null
+    });
+    const recovery = { id, at, legacy, archive: path.relative(stateDir, archive), messageCount: s.messages.length };
+    const previous = { messages: s.messages, summary: s.summary, auditBlocked: s.auditBlocked, auditRecovery: s.auditRecovery };
+    s.messages = [];
     s.summary = '';
-    return { from, to: s.messages.length };
+    s.auditBlocked = null;
+    s.auditRecovery = recovery;
+    if (!saveSession(s)) {
+      Object.assign(s, previous);
+      throw new Error('审核隔离状态持久化失败');
+    }
+    s.turnTexts?.clear();
+    log(`[standalone] 审核失败上下文已隔离（${s.id}）：${recovery.messageCount} 条，等待后续新消息`);
+    return recovery;
   }
 
   function saveSession(s) {
@@ -191,16 +195,19 @@ export function createStandaloneBackend(cfg, { log = () => {}, toolRegistry } = 
         messages: s.messages,
         summary: s.summary ?? '',
         auditBlocked: s.auditBlocked ?? null,
+        auditRecovery: s.auditRecovery ?? null,
         createdAt: s.createdAt,
         updatedAt: nowIso()
       });
       meta.sessions ??= {};
       meta.sessions[s.id] = { workspaceId: s.workspaceId, preset: s.preset, updatedAt: nowIso() };
       writeJsonFile(metaFile, meta);
+      return true;
     } catch (error) {
       // 以前这里没有 try：Windows 上 renameSync 偶发 EPERM 会把整个回合静默吞掉，
       // 表现出来就是“消息发出去了，但重启后历史全没了”。
       log(`[standalone] 保存会话失败（${s.id}）：${error?.message ?? error}`);
+      return false;
     }
   }
 
@@ -218,11 +225,20 @@ export function createStandaloneBackend(cfg, { log = () => {}, toolRegistry } = 
       messages: Array.isArray(data.messages) ? data.messages : [],
       summary: data.summary ?? '',
       auditBlocked: data.auditBlocked ?? null,
+      auditRecovery: data.auditRecovery ?? null,
       createdAt: data.createdAt ?? nowIso(),
       turnSeq: 0,
       abort: null,
       chain: Promise.resolve()
     };
+    if (s.auditBlocked) {
+      try {
+        isolateAuditContext(s, s.auditBlocked.lastError, { legacy: true });
+        saveSession(s);
+      } catch (error) {
+        log(`[standalone] 审核现场留档失败，暂保留暂停状态（${s.id}）：${error?.message ?? error}`);
+      }
+    }
     sessions.set(s.id, s);
     return s;
   }
@@ -502,13 +518,13 @@ export function createStandaloneBackend(cfg, { log = () => {}, toolRegistry } = 
   async function runTurnOnce(s, userText) {
     const turn = ++s.turnSeq;
     meta.turnSeq = (meta.turnSeq ?? 0) + 1;
-    // 重试时 userText 是 null：不再往历史里塞空消息，只把已有上下文再发一次。
     if (userText != null) s.messages.push({ role: 'user', content: userText });
-    emit(s.id, { type: 'turn/start', data: { turn } });
+    emit(s.id, { type: 'turn/start', data: { turn, ...(s.auditRecovery ? { auditRecovery: s.auditRecovery } : {}) } });
     s._auditHit = false;
 
     let finalText = '';
     let failure = null;
+    let recovery = null;
     try {
       const toolDefs = (await tools.list()).map((t) => tools.toOpenAiTool(t));
       for (let step = 0; step < MAX_STEPS; step += 1) {
@@ -597,6 +613,13 @@ export function createStandaloneBackend(cfg, { log = () => {}, toolRegistry } = 
       s._auditHit = isAuditRejection(failure);
       s._lastAudit = s._auditHit ? failure : null;
       if (!s._auditHit) log(`[standalone] 回合失败（${s.id}）：${JSON.stringify(failure)}`);
+      else {
+        try { recovery = isolateAuditContext(s, failure); }
+        catch (archiveError) {
+          s.auditBlocked = { at: nowIso(), lastError: failure, archiveFailed: true };
+          log(`[standalone] 审核现场留档失败，保留原上下文（${s.id}）：${archiveError?.message ?? archiveError}`);
+        }
+      }
       // Errors are control events, never assistant speech or QQ fallback text.
     } finally {
       s.abort = null;
@@ -607,7 +630,10 @@ export function createStandaloneBackend(cfg, { log = () => {}, toolRegistry } = 
         data: {
           turn,
           reason: failure
-            ? { kind: 'failed', ...failure, ...(s._auditHit ? { audit: true, blocked: !!s.auditNoRetry, notify: !!s.auditNoRetry } : {}) }
+            ? { kind: 'failed', ...failure, ...(s._auditHit ? {
+                audit: true, blocked: !recovery, notify: false, recovered: !!recovery,
+                ...(recovery ? { auditRecoveryAt: recovery.at, auditRecovery: recovery } : {})
+              } : {}) }
             : { kind: 'completed' }
         }
       });
@@ -615,44 +641,19 @@ export function createStandaloneBackend(cfg, { log = () => {}, toolRegistry } = 
     return finalText;
   }
 
-  /**
-   * 一轮对话。只对「内容审核拦截」做一次「备份 → 收缩 → 重试」；
-   * 其他失败（tool_call_id 配对、参数、配额）原样报错，不动历史。
-   */
+  /** 一轮只提交一次输入；审核失败留档隔离，后续新消息重新开始。 */
   async function runTurn(s, userText) {
     if (s.auditBlocked) {
-      log(`[standalone] 会话因审核拦截暂停中，跳过本轮（${s.id}）`);
-      emit(s.id, {
-        type: 'turn/end',
-        data: {
-          turn: s.turnSeq,
-          reason: {
-            kind: 'failed',
-            code: 'audit_blocked',
-            apiCode: 'data_inspection_failed',
-            message: '会话因内容审核暂停，等人工处理',
-            audit: true,
-            blocked: true,
-            notify: false
-          }
-        }
-      });
-      return '';
+      // 只在留档失败时仍暂停；下次请求先重试本地留档，不调用模型。
+      try { isolateAuditContext(s, s.auditBlocked.lastError, { legacy: true }); }
+      catch {
+        emit(s.id, { type: 'turn/end', data: { turn: s.turnSeq, reason: {
+          kind: 'failed', code: 'audit_archive_failed', audit: true, blocked: true, notify: false
+        } } });
+        return '';
+      }
     }
-    s.auditNoRetry = false;
-    const first = await runTurnOnce(s, userText);
-    if (!s._auditHit) return first;
-    const backup = backupSessionFile(s.id);
-    const shrunk = shrinkForAuditRetry(s);
-    log(`[standalone] 内容审核拦截（${s.id}）：已备份 ${backup || '(备份失败)'}，历史 ${shrunk.from}→${shrunk.to}，重试一次`);
-    s.auditNoRetry = true;
-    const second = await runTurnOnce(s, null);
-    if (s._auditHit) {
-      s.auditBlocked = { at: nowIso(), tries: 2, lastError: s._lastAudit, backup, notified: true };
-      saveSession(s);
-      log(`[standalone] 收缩后仍被拦，会话已暂停（${s.id}），等人工处理`);
-    }
-    return second;
+    return runTurnOnce(s, userText);
   }
 
   // ── Backend 契约实现 ──────────────────────────────────────────────────────
@@ -686,6 +687,16 @@ export function createStandaloneBackend(cfg, { log = () => {}, toolRegistry } = 
     },
 
     sessions: {
+      // 桥接投递前读取；不发模型请求，也不作为模型工具暴露。
+      auditStatus({ sessionId } = {}) {
+        const s = sessions.get(sessionId) ?? loadSession(sessionId);
+        if (s?.auditBlocked) {
+          try { isolateAuditContext(s, s.auditBlocked.lastError, { legacy: true }); }
+          catch (error) { log(`[standalone] 审核现场仍无法留档（${s.id}）：${error?.message ?? error}`); }
+        }
+        return s ? { recovery: s.auditRecovery ?? null, blocked: !!s.auditBlocked } : null;
+      },
+
       async create({ workspaceId, agentPreset } = {}) {
         const id = newId('sess');
         const s = {
@@ -806,6 +817,7 @@ export function createStandaloneBackend(cfg, { log = () => {}, toolRegistry } = 
         emit(sessionId, {
           sessionId,
           messages: s.messages.slice(-50).map((m) => ({ role: m.role, content: m.content })),
+          ...(s.auditRecovery ? { auditRecovery: s.auditRecovery } : {}),
           projections: {}
         }, { snapshot: true });
       },
