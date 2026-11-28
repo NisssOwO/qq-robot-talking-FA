@@ -4127,9 +4127,17 @@ if ($('btn-ag-quota')) {
       const r = await fetch('/panel/api/antigravity/quota?force=1');
       const d = await r.json();
       if (!d.ok) { line.textContent = `查询失败：${d.error || '未知'}`; return; }
-      const g = d.gemini || {};
-      line.textContent = `周 ${fmtPct(g.weekly)}${fmtAt(g.resetWeekly)} · 5 小时 ${fmtPct(g.fiveHour)}${fmtAt(g.resetFiveHour)}`;
-      line.dataset.level = d.verdict?.level || '';
+      // d.gemini.weekly 是对象（带 remaining / resetsAt），纯数字在 d.verdict 里。
+      // 老写法把这个对象直接喂给 Math.round，界面上就是「周 NaN%」。
+      const v = d.verdict || {};
+      const parts = [
+        `周 ${fmtPct(v.weekly)}${fmtAt(v.resetWeekly)}`,
+        `5 小时 ${fmtPct(v.fiveHour)}${fmtAt(v.resetFiveHour)}`,
+      ];
+      if (typeof v.credits === 'number') parts.push(`credits ${v.credits}`);
+      line.textContent = parts.join(' · ');
+      line.dataset.level = v.level || '';
+      line.title = v.reason || '';
     } catch (e) {
       line.textContent = `查询失败：${e?.message ?? e}`;
     } finally {

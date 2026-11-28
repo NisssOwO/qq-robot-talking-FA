@@ -302,6 +302,14 @@ it('点一下翻转，并把选择写进 localStorage', () => {
   assert.equal(wrote['qqbot.selfcheck.open'], '0');
 });
 
+it('额度渲染读的是 verdict 里的数字，不是 gemini 里的对象', () => {
+  // 2026-11-28 的 bug：d.gemini.weekly 是 {group,window,remaining,resetsAt}，
+  // 直接 fmtPct(对象) → Math.round(NaN)，面板上显示「周 NaN%」。
+  const html = readFileSync(new URL('../app/ui.html', import.meta.url), 'utf8');
+  assert.ok(html.includes('const v = d.verdict || {}'), '额度渲染应取 d.verdict');
+  assert.ok(!/fmtPct\(g\.weekly\)/.test(html), '不能把 gemini.weekly 对象直接喂给 fmtPct');
+});
+
 it('额度低时多一条「Antigravity 额度」告警', () => {
   const r = buildChecks({ now: 1_700_000_000_000, quota: { level: 'warn', weekly: 9, fiveHour: 12, reason: '周额度见底' } });
   const row = r.checks.find((c) => c.id === 'antigravity-quota');
