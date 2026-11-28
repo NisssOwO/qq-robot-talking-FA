@@ -23,7 +23,7 @@
 | B2 | 额度查询接口 `/panel/api/antigravity/quota` | ✅ 代码完成 | 返回 `/usage` 解析结果 + `evaluateQuota` 判定，缓存 5 分钟 |
 | C3 | 日志里 `DSH 事件流` 残留确认 | ✅ 已查清并修 | 真相：`backendLabel()` 在模块级，读不到 `main()` 里的局部 `cfg`，`try/catch` 一直返回 `'DSH'`——功能正常，只是每处日志都写错后端名。已改成读模块级 `CFG_BACKEND` 缓存 |
 | D1 | 提交 | ✅ 已完成 | `deacfc7`（30 文件）→ `b0ba7dd`（bump 1.3.0）→ `6f0aaba`（release upload 修复）；工作区 0 处变更 |
-| D2 | 版本号与发版 | ✅ 1.3.0 已发布 | https://github.com/NisssOwO/qq-robot-talking-FA/releases/tag/v1.3.0 · setup.exe 27.2 MB / zip 42 MB，远端 SHA256 校验一致 |
+| D2 | 版本号与发版 | ✅ 1.3.1 已发布 | https://github.com/NisssOwO/qq-robot-talking-FA/releases/tag/v1.3.1 · setup.exe 27.2 MB / zip 42 MB，远端 SHA256 校验一致 |
 
 ## A6 真机一轮完整对话
 
@@ -109,3 +109,17 @@ DSH 已就绪（模式: reserved2）
 2. **`release.mjs` 的 upload 阶段有个真 bug**：`state.assets` 落盘时只存了 `kind/name/size/sha256`，没存 `localPath`，upload 里 `path.isAbsolute(a.localPath)` 直接 `TypeError: The "path" argument must be of type string. Received undefined`。dry-run 发现不了，因为 dry-run 在打印后就 `continue` 了。已修：preflight 时把 `localPath`（相对 ROOT）写进 state，upload 时优先用 `spec.localPath`、退到 state 里的相对路径，都没有就明确报错。`test-release.mjs` 仍 49 项全绿。
 
 **未做**：安装包没有签名。`installer\sign.ps1` 调 `Get-ChildItem -CodeSigningCert`，本机 PowerShell 的 Certificate provider 没有这个参数，`build-installer` 报「签名失败（1）」后继续——不影响发布，只是别人装会看到「未知发布者」。
+
+### 发版记录（2026-11-28，v1.3.1）
+
+v1.3.0 的包打在 UI 额度渲染修复之前（`dist\release` 的快照是 10:09，修复在 10:49），装了 1.3.0 点「查询额度」仍是 `周 NaN%`。所以补发一版，不覆盖 v1.3.0——那个 tag 指向 `deacfc7`，修复在后面的 `50f79e4`，覆盖同版本号会让 tag 和包对不上。
+
+- 版本：`1.3.1`，tag 指向 `b4a71bd`
+- 安装包：`QQ聊天机器人-1.3.1-setup.exe` 28,487,083 字节（ISCC 编译 29.156 秒）
+- 绿色包：`QQ聊天机器人-1.3.1.zip` 44,085,814 字节，4380 条目
+- 资产 SHA256：setup `941bcaa47460…`、zip `e9d6246c352f…`，verify 下载回来逐个比对一致
+- 发布地址：https://github.com/NisssOwO/qq-robot-talking-FA/releases/tag/v1.3.1
+
+打包前确认 `dist\release\app\ui.html` 含 `d.verdict`（新渲染），避免再发一次旧快照。签名仍失败，同前（`sign.ps1` 的 `CodeSigningCert` 参数不存在）。
+
+**踩的第三个坑**：想把这份记录 amend 进 bump 提交，结果 hash 从 `b4a71bd` 变成 `fa2510d`，而 tag `v1.3.1` 已经指向 `b4a71bd` 推上去了——amend 会让 tag 指向的 commit 变成不可达对象。`git reset --hard b4a71bd` 回退，记录单独成一个提交。**已经打了 tag 的提交不能 amend。**
