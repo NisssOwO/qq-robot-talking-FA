@@ -1,0 +1,26 @@
+{
+  "id": "p4-bridge-lock",
+  "title": "单实例锁用进程出生时间判归属，而不是租约年龄",
+  "why": "旧锁只有一个 PID，而 PID 会被系统回收；老逻辑「锁文件超过 N 秒就当过期删掉重试」会把还活着的实例的锁删掉，起出双实例。\n改成锁里记 {pid, born, host, startedAt}，用进程真实出生时间跟锁里的 born 对（容差 3 秒）：对得上就是活锁，绝不放手。\n两处偏离原 TODO：①出生时间不符不直接退出——那只证明原进程死了，而崩溃重启是最常见情况，改为先探控制台端口，被占才拒绝接管；②反向硬不变量——出生时间对得上就一定不放手，即使端口看起来空闲（改配置或 netstat 失败都会让端口假空闲，按老逻辑就双实例）。\n坑：PowerShell 的 StartTime 带 7 位小数，截断小数位会丢掉 Z 被当成本地时间，整体偏 8 小时。别去 trim。",
+  "createdAt": "2026-11-20T04:20:30.066Z",
+  "files": [
+    {
+      "path": "src/bridge.js",
+      "blocks": [
+        {
+          "start": 23,
+          "end": 25,
+          "text": "// [qqbot-patch:p4-bridge-lock] begin\nimport { parseLock, serializeLock, describeLock, judgeLock, selfBornTime, processStartTime } from './bridge-lock.mjs';\n// [qqbot-patch:p4-bridge-lock] end"
+        },
+        {
+          "start": 1376,
+          "end": 1397,
+          "text": "// [qqbot-patch:p4-bridge-lock] begin\nfunction lockTryCreate() {\n  try {\n    fs.writeFileSync(LOCK_FILE, serializeLock({\n      pid: process.pid, born: selfBornTime(), host: os.hostname(), startedAt: new Date().toISOString()\n    }), { flag: 'wx', mode: 0o600 });\n    return true;\n  } catch (error) {\n    if (error?.code === 'EEXIST') return false;\n    throw error;\n  }\n}\n\nfunction readLockRaw() {\n  try {\n    return { raw: fs.readFileSync(LOCK_FILE, 'utf8') };\n  } catch (error) {\n    if (error?.code === 'ENOENT') return { missing: true };\n    return { error };\n  }\n}\n// [qqbot-patch:p4-bridge-lock] end"
+        }
+      ]
+    }
+  ],
+  "replaces": [
+    "src/bridge.js：acquireLock / releaseLock 整体改写（原 LOCK_FILE + 过期删除逻辑），回退靠 git。"
+  ]
+}

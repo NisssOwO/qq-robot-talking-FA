@@ -823,6 +823,9 @@ statusView.innerHTML = head('LAUNCHER', '启动与状态', '把网关和机器�
     <div style="min-width:150px"><div class="live-state" id="live-state" style="font-size:19px">—</div><div class="live-sub" id="live-sub">读取机器人状态中…</div></div>
   </div>
   <div class="stats" id="live-facts" style="grid-template-columns:repeat(4,1fr)"></div>
+<!-- [qqbot-patch:p7-wake-ledger] begin -->
+  <div class="hint" id="live-ledger" style="white-space:pre-wrap;border-top:1px dashed var(--line,#2a2f38);margin:0 16px;padding:10px 0 12px"></div>
+<!-- [qqbot-patch:p7-wake-ledger] end -->
 </div>
 
 <div class="grid">
@@ -847,6 +850,18 @@ statusView.innerHTML = head('LAUNCHER', '启动与状态', '把网关和机器�
     </div>
   </div>
 </div>
+
+<!-- [qqbot-patch:p5-selfcheck] begin -->
+<div class="card" id="selfcheck-card">
+  <div class="card-head" id="selfcheck-head" style="cursor:pointer;user-select:none" title="点一下展开 / 收起">
+    <span id="selfcheck-caret" style="width:12px;color:var(--muted);font-size:11px">▸</span>
+    <div class="card-title">自检</div>
+    <span class="hint" id="selfcheck-count" style="margin-left:10px"></span>
+    <div class="spacer"></div>
+    <span class="hint" id="selfcheck-headline">检查中…</span></div>
+  <div id="selfcheck-list"></div>
+</div>
+<!-- [qqbot-patch:p5-selfcheck] end -->
 
 <div class="card" id="gw-missing" hidden style="border-color:#f0c9a8">
   <div class="card-head" style="background:#fff8f1;border-bottom-color:#f0c9a8"><div class="card-title" style="color:#a35b1f" id="gw-missing-title">还差一步：装 SnowLuma 网关</div></div>
@@ -956,6 +971,18 @@ modelView.innerHTML = head('MODEL / KEYS', '模型与密钥', '机器人要调�
       <input type="radio" name="backend" id="backendDsh" value="dsh">
       <span class="choice-txt"><b>连 DeepSeek Harness</b>用 DSH 里配好的模型和会话</span>
     </label>
+    <label class="choice">
+      <input type="radio" name="backend" id="backendAntigravity" value="antigravity">
+      <span class="choice-txt"><b>Antigravity 订阅</b>走本机 agy 用 Google AI 额度，不花 API 钱（模型在 config.json 的 antigravity 段）</span>
+    </label>
+    <!-- [qqbot-patch:p11-antigravity-quota] begin -->
+    <div class="field">
+      <div class="field-actions">
+        <button id="btn-ag-quota" class="btn mini">查询额度</button>
+        <span class="hint" id="ag-quota-line">Antigravity：点一下查周窗口与 5 小时窗口剩余</span>
+      </div>
+    </div>
+    <!-- [qqbot-patch:p11-antigravity-quota] end -->
     <div class="field">
       <label>DSH 地址</label>
       <input id="dshBaseUrl" placeholder="http://127.0.0.1:3080">
@@ -1582,6 +1609,74 @@ function ovSetSt(id, ok, warn) {
   e.textContent = ok ? '在线' : warn ? '启动中' : '离线';
   e.className = 'conn-state' + (ok ? ' ok' : warn ? ' warn' : '');
 }
+// [qqbot-patch:p5-selfcheck] begin （面板侧：折叠状态 + 渲染）
+// 分层自检：后端给的是 [{id,label,level,detail,why,fix}]，这里只负责画。
+// why 一定要显示出来 —— 只有一个红点、不说「这层没了会怎样」，等于没自检。
+//
+// 这张卡可以收起来。折叠状态存在变量 + localStorage 里，不放 DOM 上：
+// refreshStatus 每 2.5 秒重绘一次列表，状态放 DOM 会被冲掉，用户正读着 why 就自己弹回去了。
+const SC_OPEN_KEY = 'qqbot.selfcheck.open';
+let scOpen = (() => {
+  try { const v = localStorage.getItem(SC_OPEN_KEY); return v === null ? false : v === '1'; } catch { return false; }
+})();
+function scApplyOpen() {
+  const card = $('selfcheck-card'), list = $('selfcheck-list'), caret = $('selfcheck-caret');
+  if (!card || !list) return;
+  list.style.display = scOpen ? '' : 'none';
+  if (caret) caret.textContent = scOpen ? '▾' : '▸';
+  card.dataset.open = scOpen ? '1' : '0';
+}
+function scToggleOpen() {
+  scOpen = !scOpen;
+  try { localStorage.setItem(SC_OPEN_KEY, scOpen ? '1' : '0'); } catch { /* 隐私模式写不进去也不影响用 */ }
+  scApplyOpen();
+}
+function ovRenderSelfCheck(sc) {
+  const box = $('selfcheck-list'), head = $('selfcheck-headline'), cnt = $('selfcheck-count');
+  if (!box) return;
+  const headEl = $('selfcheck-head');
+  if (headEl) headEl.onclick = scToggleOpen;
+  const paintCount = (s) => {
+    if (!cnt) return;
+    const n = s || {};
+    const parts = [`✓ ${n.ok || 0}`];
+    if (n.warn) parts.push(`⚠ ${n.warn}`);
+    if (n.fail) parts.push(`阻塞 ${n.fail}`);
+    cnt.textContent = parts.join(' · ');
+    cnt.style.color = n.fail ? '#b3261e' : n.warn ? '#a35b1f' : 'var(--muted)';
+  };
+  const checks = sc && Array.isArray(sc.checks) ? sc.checks : [];
+  const word = { ok: '正常', warn: '隐患', fail: '阻塞' };
+  const tone = { ok: 'var(--muted)', warn: '#a35b1f', fail: '#b3261e' };
+  if (!checks.length) {
+    box.innerHTML = '<div class="info" style="padding:14px 16px;color:var(--muted)">还没拿到自检结果（桥接或面板还没起来）。</div>';
+    if (head) { head.textContent = '—'; head.style.color = 'var(--muted)'; }
+    paintCount(null);
+    scApplyOpen();
+    return;
+  }
+  box.innerHTML = checks.map((c) => {
+    const lv = c.level === 'ok' ? 'ok' : c.level === 'warn' ? 'warn' : '';
+    const col = tone[c.level] || 'var(--muted)';
+    const fix = c.fix ? `<div style="margin-top:4px;color:${col}">→ ${scopeEsc(c.fix)}</div>` : '';
+    return `<div style="display:flex;gap:10px;padding:10px 16px;border-top:1px solid var(--line,#e9e5df)">
+      <i class="led ${lv}" style="margin-top:5px;flex:0 0 auto"></i>
+      <div style="min-width:0">
+        <div><strong>${scopeEsc(c.label)}</strong><span style="margin-left:8px;color:${col}">${word[c.level] || ''}</span><span style="margin-left:8px;color:var(--muted)">${scopeEsc(c.detail)}</span></div>
+        <div style="margin-top:3px;color:var(--muted)">${scopeEsc(c.why)}</div>
+        ${fix}
+      </div>
+    </div>`;
+  }).join('');
+  if (head) {
+    const s = (sc && sc.summary) || {};
+    head.textContent = s.headline || '';
+    head.style.color = s.fail ? '#b3261e' : s.warn ? '#a35b1f' : 'var(--muted)';
+  }
+  paintCount((sc && sc.summary) || null);
+  scApplyOpen();
+}
+// [qqbot-patch:p5-selfcheck] end
 const OV_REASON = {
   atMention: '被 @', nameMention: '叫名字', question: '被提问', poke: '拍一拍',
   proactiveCheck: '主动搭话', replyCheck: '等回复', admin: '手动', probability: '随机醒', anyMessage: '新消息'
@@ -1593,6 +1688,9 @@ async function loadOverview() {
     const s = await api('status');
     const gw = s.gateway || s.snowluma || {}, bot = s.bot || {}, cfg = s.config || {};
     const botUp = !!(bot.running);
+    // [qqbot-patch:p5-selfcheck] begin （调用点要和上面整段一起存活，否则回退后 ReferenceError）
+    ovRenderSelfCheck(s.selfCheck);
+    // [qqbot-patch:p5-selfcheck] end
     ovSetLed('ov-led-5099', !!gw.webui, !!gw.running);
     ovSetSt('ov-st-5099', !!gw.webui, !!gw.running && !gw.webui);
     ovSetLed('ov-led-38000', !!gw.onebotHttp, !!gw.running);
@@ -2004,6 +2102,9 @@ qzoneView.innerHTML = head('QZONE', '空间', '到点让她自己发一条说说
       </div>
       <div class="field">
         <label>每次到点，这段文字会交给模型</label>
+<!-- [qqbot-patch:p6-qzone-template-source] begin -->
+        <div class="hint" id="qz-prompt-source" style="white-space:pre-wrap"></div>
+<!-- [qqbot-patch:p6-qzone-template-source] end -->
         <textarea id="qz-prompt" rows="14" spellcheck="false" style="width:100%;font-family:var(--mono,ui-monospace,Consolas,monospace);font-size:12.5px;line-height:1.75;resize:vertical"></textarea>
         <div class="hint" id="qz-prompt-hint" style="white-space:pre-wrap"></div>
       </div>
@@ -2154,7 +2255,34 @@ function qzFill(st) {
   // 一样就按「默认」存（存空串），这样以后升级默认文案时不会被旧快照钉死。
   qzPromptDefault = String(st.promptDefault ?? '');
   if ($('qz-prompt')) $('qz-prompt').value = String(st.promptEffective ?? '');
-  if ($('qz-prompt-state')) $('qz-prompt-state').textContent = st.promptIsDefault ? '默认' : '已自定义';
+  // 谁在生效（P6）：标签只说明来源，真正的对照信息在下面那行指纹里。
+  // 起因是 11-15 那次说说突然不带中文 —— 面板显示「默认」，实际跑的是面板里一份旧模板。
+  const pm = st.promptMeta || null;
+  if ($('qz-prompt-state')) {
+    $('qz-prompt-state').textContent = pm?.source === 'file'
+      ? '文件覆盖'
+      : pm?.source === 'panel'
+        ? (pm?.isDefault ? '面板（与默认一致）' : '面板自定义')
+        : (st.promptIsDefault ? '默认' : '已自定义');
+  }
+  // [qqbot-patch:p6-qzone-template-source] begin
+  if ($('qz-prompt-source')) {
+    const bits = [];
+    const filePath = String(pm?.file?.path ?? 'prompts/qzone-prompt.md');
+    bits.push(pm && pm.hash
+      ? `生效：sha256 ${pm.hash} · ${pm.chars} 字 · ${pm.lines} 行`
+      : '生效：读不到模板信息');
+    if (pm?.source === 'file') bits.push(`来自 ${filePath}（在这个框里保存会改成用面板这份）`);
+    else if (pm?.source === 'panel') bits.push('来自面板（存在 config.json 里）');
+    else bits.push('来自代码里的默认模板');
+    if (pm?.shadowed) {
+      bits.push(`注意：${filePath} 里还有一份不同的（sha256 ${pm.file?.hash ?? '?'} · ${String(pm.file?.chars ?? 0)} 字），当前用的是面板这份。想用文件那份，就把上面的框清空再保存。`);
+    }
+    const defHash = pm?.defaultMeta?.hash;
+    if (defHash && pm?.hash && pm.hash !== defHash) bits.push(`（默认模板是 sha256 ${defHash}）`);
+    $('qz-prompt-source').textContent = bits.join('\n');
+  }
+  // [qqbot-patch:p6-qzone-template-source] end
   if ($('qz-prompt-hint')) {
     const list = Array.isArray(st.promptPlaceholders) ? st.promptPlaceholders : [];
     $('qz-prompt-hint').textContent = '可用的占位符（发的时候会替换成当时的内容）：\n'
@@ -3043,7 +3171,7 @@ async function refreshStatus() {
     if ($('pid-gw')) $('pid-gw').textContent = gw.pid ? String(gw.pid) : (gw.running ? '外部进程' : '—');
     if ($('pid-bot')) $('pid-bot').textContent = bot.pid ? String(bot.pid) : (botRunning ? '外部进程' : '—');
     if ($('meta-bot')) {
-      const backLabel = s.config?.backend === 'dsh' ? 'DSH' : '内置';
+      const backLabel = s.config?.backend === 'antigravity' ? 'Antigravity' : (s.config?.backend === 'dsh' ? 'DSH' : '内置');
       $('meta-bot').textContent = botRunning
         ? '运行中 · 后端 ' + backLabel + (gw.onebotWs ? ' · QQ 已在线' : ' · 等 QQ 上线')
         : '未运行';
@@ -3092,8 +3220,10 @@ async function refreshStatus() {
       // 后端：standalone（直连模型）/ dsh（连 DeepSeek Harness）
       const dshCfg = s.config.dsh || {};
       const onDsh = s.config.backend === 'dsh';
+  const onAg = s.config.backend === 'antigravity';
       $('backendDsh').checked = onDsh;
-      $('backendStandalone').checked = !onDsh;
+  $('backendAntigravity').checked = onAg;
+      $('backendStandalone').checked = !onDsh && !onAg;
       if (!$('dshBaseUrl').value) $('dshBaseUrl').value = dshCfg.baseUrl || '';
       $('dsh-hint').textContent = onDsh
         ? (dshCfg.baseUrl ? '当前配置：' + dshCfg.baseUrl : '还没填地址，点「检测 DSH 端口」')
@@ -3124,8 +3254,61 @@ function fmtAgo(ms) {
 }
 const WAKE_REASON = {
   atMention: '被 @', question: '被提问', poke: '拍一拍', proactiveCheck: '主动搭话',
-  replyCheck: '等回复', admin: '手动', nameMention: '叫名字', probability: '随机醒', anyMessage: '新消息'
+  replyCheck: '等回复', admin: '手动', nameMention: '叫名字', probability: '随机醒', anyMessage: '新消息',
+  keyword: '关键词', speaker: '有人提到', timeout: '潜水定时', bootstrap: '首次引导'
 };
+
+// [qqbot-patch:p7-wake-ledger] begin
+// 唤醒原因带子类型（keyword:小鲸鱼），显示成「关键词(小鲸鱼)」，别把子类型丢了。
+function wakeReasonLabel(reason) {
+  const s = String(reason ?? '');
+  if (!s) return '—';
+  const at = s.indexOf(':');
+  const base = at >= 0 ? s.slice(0, at) : s;
+  const sub = at >= 0 ? s.slice(at + 1) : '';
+  const zh = WAKE_REASON[base] || base;
+  return sub ? zh + '(' + sub + ')' : zh;
+}
+
+function shortKey(key) {
+  return String(key ?? '').replace('group:', '群 ').replace('private:', '私聊 ');
+}
+
+// 唤醒队列的可见记录（P7）。之前这些只写进日志：连说两句、它只回一句，
+// 用户完全看不到中间发生过「暂存 / 合并 / 跳过一次补发」。
+function renderWakeLedger(rows) {
+  const box = $('live-ledger');
+  if (!box) return;
+  const list = Array.isArray(rows) ? rows.slice(-8).reverse() : [];
+  if (!list.length) {
+    box.textContent = '队列：最近没有暂存或降级。';
+    return;
+  }
+  const lines = list.map(function (e) {
+    const t = new Date(Number(e.at) || 0).toTimeString().slice(0, 5);
+    const k = shortKey(e.key);
+    if (e.kind === 'stash') {
+      const what = e.manual ? '手动搭话排队' : '暂存 ' + wakeReasonLabel(e.reason) + '@seq' + (e.seq ?? 0);
+      return t + '  ' + k + '  会话忙（' + (e.busy || '未知') + '），' + what + '（队列 ' + (e.queued ?? 1) + ' 条）';
+    }
+    if (e.kind === 'upgrade') {
+      return t + '  ' + k + '  合并窗口内升级：' + wakeReasonLabel(e.from) + ' → ' + wakeReasonLabel(e.to);
+    }
+    if (e.kind === 'replay') {
+      const merged = Number(e.merged) > 1 ? '（合并 ' + e.merged + ' 条，最早 seq' + (e.oldestSeq ?? 0) + '）' : '';
+      return t + '  ' + k + '  补发 ' + wakeReasonLabel(e.reason) + '@seq' + (e.seq ?? 0) + merged;
+    }
+    if (e.kind === 'skip') {
+      return t + '  ' + k + '  跳过补发：' + (e.merged ?? 0) + ' 条已被当前回合读到';
+    }
+    if (e.kind === 'timer') {
+      return t + '  ' + k + '  补排定时器：' + ((e.reasons || []).map(wakeReasonLabel).join(' / ') || '—');
+    }
+    return t + '  ' + k + '  ' + String(e.kind || '');
+  });
+  box.textContent = '队列（最近 8 条，新的在上）：\n' + lines.join('\n');
+}
+// [qqbot-patch:p7-wake-ledger] end
 
 // 判断顺序就是「它现在最该被理解成什么状态」：暂停 > 正在干活 > 静默 > 观察/潜水 > 待命。
 function liveVerdict(d) {
@@ -3166,6 +3349,7 @@ async function loadLive() {
   $('live-facts').innerHTML = facts.map(function (pair) {
     return '<div class="stat"><div class="stat-label">' + pair[0] + '</div><div class="stat-value" style="font-size:15px">' + pair[1] + '</div></div>';
   }).join('');
+  renderWakeLedger(d && d.ok !== false ? d.wakeLedger : []);
 }
 
 let logWhich = 'bridge';
@@ -3284,7 +3468,7 @@ async function saveAll(btnId, toastId) {
         wsUrl: $('wsUrl').value, httpUrl: $('httpUrl').value, accessToken: unmaskKey($('accessToken').value),
         // 对话范围（群/好友/停用/备注/管理员/端口）只在「对话范围」页保存，
         // 这里不提交——否则没进过那页时 scopeState 是空的，会把白名单清空。
-        backend: $('backendDsh').checked ? 'dsh' : 'standalone',
+        backend: $('backendAntigravity').checked ? 'antigravity' : ($('backendDsh').checked ? 'dsh' : 'standalone'),
         dshBaseUrl: $('dshBaseUrl').value
       })
     });
@@ -3924,6 +4108,36 @@ $('btn-fetch-models').onclick = async () => {
 };
 
 // 「检测 DSH 端口」：DSH 桌面端每次启动换随机端口，面板现场扫一遍再填进来。
+// [qqbot-patch:p11-antigravity-quota] begin
+if ($('btn-ag-quota')) {
+  const fmtPct = (v) => (v === null || v === undefined ? '—' : `${Math.round(v)}%`);
+  const fmtAt = (iso) => {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    const p = (n) => String(n).padStart(2, '0');
+    return `（${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())} 重置）`;
+  };
+  $('btn-ag-quota').onclick = async () => {
+    const btn = $('btn-ag-quota');
+    const line = $('ag-quota-line');
+    btn.disabled = true;
+    line.textContent = '查询中…（要跑 /usage + /credits，约 6 秒）';
+    try {
+      const r = await fetch('/panel/api/antigravity/quota?force=1');
+      const d = await r.json();
+      if (!d.ok) { line.textContent = `查询失败：${d.error || '未知'}`; return; }
+      const g = d.gemini || {};
+      line.textContent = `周 ${fmtPct(g.weekly)}${fmtAt(g.resetWeekly)} · 5 小时 ${fmtPct(g.fiveHour)}${fmtAt(g.resetFiveHour)}`;
+      line.dataset.level = d.verdict?.level || '';
+    } catch (e) {
+      line.textContent = `查询失败：${e?.message ?? e}`;
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
+// [qqbot-patch:p11-antigravity-quota] end
 $('btn-fetch-dsh').onclick = async () => {
   const btn = $('btn-fetch-dsh');
   btn.disabled = true;

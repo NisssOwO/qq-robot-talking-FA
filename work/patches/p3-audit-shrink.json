@@ -1,0 +1,21 @@
+{
+  "id": "p3-audit-shrink",
+  "title": "审核被拒时先降粒度重试一次，再谈隔离",
+  "why": "旧逻辑第一次被拒就整段收缩历史重试，命中率低：审核拦的往往只是历史里某一句，不是当前请求。\n这里先只发「system + 最新一条 user」，把历史和摘要都拿掉，成功了就完全不必进入隔离。\n硬约束：只在回合还没执行过任何工具时缩——已经发过消息的回合重发会把同一条消息再发一遍，比隔离更糟。每回合最多缩一次（_auditShrunk 复位在 runTurnOnce 开头）。",
+  "createdAt": "2026-11-20T04:20:30.065Z",
+  "files": [
+    {
+      "path": "src/backend/standalone.mjs",
+      "blocks": [
+        {
+          "start": 379,
+          "end": 415,
+          "text": "  // [qqbot-patch:p3-audit-shrink] begin\n  async function chatWithAuditFallback(s, request, { allowShrink = true } = {}) {\n    try {\n      return await chat(request);\n    } catch (error) {\n      const info = safeFailure(error);\n      if (!isAuditRejection(info)) throw error;\n      if (!allowShrink || s._auditShrunk) throw error;\n      const minimal = minimalAuditMessages(s, request.messages);\n      if (!minimal) throw error;\n      s._auditShrunk = true;\n      log(`[standalone] 审核被拒，降粒度重试（${s.id}）：messages ${request.messages.length} → ${minimal.length}`);\n      return await chat({\n        ...request,\n        messages: minimal,\n        diagnosticContext: { ...(request.diagnosticContext ?? {}), shrink: 'audit-minimal' }\n      });\n    }\n  }\n\n  /** 只留 system（不含摘要）+ 最后一条有正文的 user；没有可交付文本就返回 null。 */\n  function minimalAuditMessages(s, messages) {\n    const systemParts = [];\n    if (s.systemPrompt) {\n      const modelName = (s.model ?? '').split('/').pop() || llmConfig().model || 'DeepSeek';\n      systemParts.push(s.systemPrompt.replace(/\\{\\{model\\}\\}/g, modelName));\n    }\n    if (s.roleCard) systemParts.push(s.roleCard);\n    const lastUser = [...(messages ?? [])].reverse()\n      .find((m) => m?.role === 'user' && typeof m.content === 'string' && m.content.trim());\n    if (!lastUser) return null;\n    const out = [];\n    if (systemParts.length) out.push({ role: 'system', content: systemParts.join('\\n\\n') });\n    out.push({ role: 'user', content: lastUser.content });\n    return out;\n  }\n  // [qqbot-patch:p3-audit-shrink] end"
+        }
+      ]
+    }
+  ],
+  "replaces": [
+    "src/backend/standalone.mjs：step 循环里的 chat(...) 改成 chatWithAuditFallback(...)；runTurnOnce 开头两行 _auditHit/_auditShrunk 复位。"
+  ]
+}

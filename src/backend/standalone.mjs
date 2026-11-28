@@ -15,6 +15,9 @@ import { rpcOk, rpcFail } from './contract.mjs';
 import { createToolRegistry } from './tools.mjs';
 import { requestMetadata, modelFailure, safeFailure } from './model-diagnostics.mjs';
 import { llmThinkingBody, describeThinking } from '../llm-params.mjs';
+// [qqbot-patch:p1-delivery-classify] begin
+import { classifyDelivery } from '../audit-recovery-v2.js';
+// [qqbot-patch:p1-delivery-classify] end
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..', '..');
@@ -364,6 +367,54 @@ export function createStandaloneBackend(cfg, { log = () => {}, toolRegistry } = 
   }
 
   /**
+   * 审核被拒后的第一次重试：不重放整条 prompt，只保留最小的可交付单元。
+   * 对应阶梯第三层「只回答最小的那个组件」——这里的最小单元是
+   * 「system（仿真提示 + 角色卡）+ 本轮最后一条 user 文本」：
+   * 历史、摘要、工具报文、图片附件全部丢掉，它们才是把输入推过审核线的东西。
+   * 每回合最多缩一次；再被拒就交给 isolateAuditContext 留档隔离。
+   *
+   * 只在**本回合还没执行过工具**时才缩：已经发过消息的回合再重发一遍，
+   * 结果是重复发送（同一个动作执行两次），比隔离更糟。
+   */
+  // [qqbot-patch:p3-audit-shrink] begin
+  async function chatWithAuditFallback(s, request, { allowShrink = true } = {}) {
+    try {
+      return await chat(request);
+    } catch (error) {
+      const info = safeFailure(error);
+      if (!isAuditRejection(info)) throw error;
+      if (!allowShrink || s._auditShrunk) throw error;
+      const minimal = minimalAuditMessages(s, request.messages);
+      if (!minimal) throw error;
+      s._auditShrunk = true;
+      log(`[standalone] 审核被拒，降粒度重试（${s.id}）：messages ${request.messages.length} → ${minimal.length}`);
+      return await chat({
+        ...request,
+        messages: minimal,
+        diagnosticContext: { ...(request.diagnosticContext ?? {}), shrink: 'audit-minimal' }
+      });
+    }
+  }
+
+  /** 只留 system（不含摘要）+ 最后一条有正文的 user；没有可交付文本就返回 null。 */
+  function minimalAuditMessages(s, messages) {
+    const systemParts = [];
+    if (s.systemPrompt) {
+      const modelName = (s.model ?? '').split('/').pop() || llmConfig().model || 'DeepSeek';
+      systemParts.push(s.systemPrompt.replace(/\{\{model\}\}/g, modelName));
+    }
+    if (s.roleCard) systemParts.push(s.roleCard);
+    const lastUser = [...(messages ?? [])].reverse()
+      .find((m) => m?.role === 'user' && typeof m.content === 'string' && m.content.trim());
+    if (!lastUser) return null;
+    const out = [];
+    if (systemParts.length) out.push({ role: 'system', content: systemParts.join('\n\n') });
+    out.push({ role: 'user', content: lastUser.content });
+    return out;
+  }
+  // [qqbot-patch:p3-audit-shrink] end
+
+  /**
    * OpenAI 兼容接口的 usage 字段名和账本不一致：这边是 prompt_tokens/completion_tokens，
    * 账本（src/model-prices.js 的 normalizeUsage）认 cacheMiss/cacheHit/output/reasoning。
    * 不转的话 totals 永远是 0——「令牌与花费」页整页显示 ¥0，就是这个原因。
@@ -521,17 +572,23 @@ export function createStandaloneBackend(cfg, { log = () => {}, toolRegistry } = 
     if (userText != null) s.messages.push({ role: 'user', content: userText });
     emit(s.id, { type: 'turn/start', data: { turn, ...(s.auditRecovery ? { auditRecovery: s.auditRecovery } : {}) } });
     s._auditHit = false;
+    s._auditShrunk = false;
 
     let finalText = '';
     let failure = null;
     let recovery = null;
+    // [qqbot-patch:p1-delivery-classify] begin
+    let toolCallCount = 0;
+    // [qqbot-patch:p1-delivery-classify] end
     try {
       const toolDefs = (await tools.list()).map((t) => tools.toOpenAiTool(t));
       for (let step = 0; step < MAX_STEPS; step += 1) {
         const { messages, dropped } = buildRequestMessages(s);
         absorbDropped(s, dropped);
-        const reply = await chat({ messages, tools: toolDefs, signal: s.abort?.signal,
-          diagnosticContext: { sessionId: s.id, turn, step, preset: s.systemPrompt, roleCard: s.roleCard, summary: s.summary } });
+        // 已经执行过工具的回合不再缩（重发会重复发送同一个动作），直接走隔离。
+        const reply = await chatWithAuditFallback(s, { messages, tools: toolDefs, signal: s.abort?.signal,
+          diagnosticContext: { sessionId: s.id, turn, step, preset: s.systemPrompt, roleCard: s.roleCard, summary: s.summary } },
+          { allowShrink: toolCallCount === 0 });
         const text = String(reply.content ?? '').trim();
         if (text) {
           const textMsg = { role: 'assistant', content: text };
@@ -575,6 +632,7 @@ export function createStandaloneBackend(cfg, { log = () => {}, toolRegistry } = 
           const args = parseToolArgs(tc.function?.arguments);
           emit(s.id, { type: 'tool/call', data: { name, callId, arguments: args } });
           const result = await tools.call(name, args);
+          toolCallCount += 1;
           const images = Array.isArray(result.images) ? result.images : [];
           emit(s.id, {
             type: 'tool/result',
@@ -625,6 +683,14 @@ export function createStandaloneBackend(cfg, { log = () => {}, toolRegistry } = 
       s.abort = null;
       log(`[standalone] 回合结束（${s.id}）：messages=${s.messages.length}，status=${failure ? 'failed' : 'completed'}`);
       saveSession(s);
+      // 成功回合也判一次交付：半拒和空回合不该被当成「已经好好回答了」。
+      // 只记录、不改恢复流程 —— 真正决定重试的是 P3（降粒度）那一步。
+    // [qqbot-patch:p1-delivery-classify] begin
+      const delivery = failure ? null : classifyDelivery({ text: finalText, toolCalls: toolCallCount });
+    // [qqbot-patch:p1-delivery-classify] end
+      if (delivery && !delivery.ok) {
+        log(`[standalone] 回合完成但交付不足（${s.id}）：outcome=${delivery.outcome}，textChars=${delivery.textChars}，toolCalls=${delivery.toolCalls}${delivery.cue ? `，cue=${delivery.cue}` : ''}`);
+      }
       emit(s.id, {
         type: 'turn/end',
         data: {
@@ -634,7 +700,7 @@ export function createStandaloneBackend(cfg, { log = () => {}, toolRegistry } = 
                 audit: true, blocked: !recovery, notify: false, recovered: !!recovery,
                 ...(recovery ? { auditRecoveryAt: recovery.at, auditRecovery: recovery } : {})
               } : {}) }
-            : { kind: 'completed' }
+            : { kind: 'completed', ...(delivery ? { delivery } : {}) }
         }
       });
     }

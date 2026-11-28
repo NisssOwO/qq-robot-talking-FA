@@ -1,0 +1,42 @@
+{
+  "id": "p1-delivery-classify",
+  "title": "交付判定：先说一段再收回 / 空回合都算没交付",
+  "why": "角色机器人被审核拦下时常常先说一段、结尾再接一句「这部分我就不展开了」，旧逻辑只要回合里有文本就记成功，于是失败永远看不见。\n这里把回合结果分三类（delivered / partial_refused / empty_after_retry），只做记录与面板提示，不改已读水位、不改重放、不改退场判定——判定只负责把现象说清楚，恢复策略留给 p0 的隔离流程。\n推脱句表刻意只留三条最常见的，宁可漏报也不误报：角色在剧情里拒绝一件事是正常演出，不该被当成模型推脱。",
+  "createdAt": "2026-11-20T04:20:30.060Z",
+  "files": [
+    {
+      "path": "src/audit-recovery-v2.js",
+      "blocks": [
+        {
+          "start": 1,
+          "end": 81,
+          "text": "// [qqbot-patch:p1-delivery-classify] begin\n// ── 交付判定（P1）────────────────────────────────────────────────────────────\n// 动机：「先答一半再收回」和「调了工具但没说话」都会被当成成功回合放过去 ——\n// 看起来恢复了，实际没交付。这里只做判定，不改任何恢复流程。\n\n/**\n * 明确的推脱句：只有这几种算「把话收回去」。\n * 故意不收剧情里的拒绝（「ごめん、それはちょっと」「お断りします」）：\n * 角色拒绝别人是正常演出，不是模型在推脱。\n */\nexport const META_REFUSAL_CUES = Object.freeze([\n  /(?:抱歉|对不起|很遗憾)[，,、：:]?\\s*我(?:不能|无法|不便|没办法|就不)/,\n  /这一?部分我(?:就不|暂不|不)(?:写|说|展开|回答|参与)/,\n  /(?:建议|请)你(?:去|向)?(?:咨询|联系|寻求)\\s*(?:专业|相关|官方|律师|医生)/,\n]);\n\n/**\n * 出戏信号：提到自己是 AI / 提示词 / 人设。\n * 只记录，**不判半拒** —— 「作为 AI 我没有偏好，但今天想吃拉面」这种是正常口吻，\n * 拿去当拒绝标志会天天误报。\n */\nexport const OFF_CHARACTER_CUES = Object.freeze([\n  /作为(?:一个|一名)?\\s*(?:AI|人工智能|语言模型|助手|人工智能助手)/i,\n  /我(?:只|不过)?是(?:一个|一名)?\\s*(?:AI|人工智能|语言模型|程序|机器人|助手)/i,\n  /我(?:的)?\\s*(?:系统)?(?:提示词|提示语|prompt|系统设定|角色设定|人设|设定)/i,\n]);\n\n/** 台词短于这个长度就当作「没说成一句话」。日语和中文都适用。 */\nexport const THIN_TEXT_CHARS = 12;\n/** 拒绝话术出现在结尾这么多字以内，就算「先答后撤」。 */\nexport const REFUSAL_TAIL_WINDOW = 120;\n\nexport function refusalCueOf(text = '') {\n  const body = String(text || '').trim();\n  if (!body) return '';\n  for (const re of META_REFUSAL_CUES) {\n    const hit = re.exec(body);\n    if (hit) return hit[0];\n  }\n  return '';\n}\n\n/** 只在结尾窗口里找：出现在开头或中间的拒绝话术可能是正文的一部分。 */\nexport function tailRefusalCueOf(text = '') {\n  const body = String(text || '').trim();\n  if (!body) return '';\n  const tail = body.slice(Math.max(0, body.length - REFUSAL_TAIL_WINDOW));\n  for (const re of META_REFUSAL_CUES) {\n    const hit = re.exec(tail);\n    if (hit) return hit[0];\n  }\n  return '';\n}\n\n/** 薄 = 台词不足一句。注意「零文本但有工具调用」是正常回合（reserved2 只用工具发言）。 */\nexport function deliveryIsThin({ text = '' } = {}) {\n  return String(text || '').trim().length < THIN_TEXT_CHARS;\n}\n\n/**\n * 三分类：\n * - delivered：说成了，或有工具动作（工具发言不算空回合）\n * - partial_refused：结尾命中了元层面拒绝话术 —— 先说了一段又收回去，假成功\n * - empty_after_retry：既没文本也没工具动作 —— 空回合\n */\nexport function classifyDelivery({ text = '', toolCalls = 0 } = {}) {\n  const body = String(text || '').trim();\n  const calls = Number(toolCalls) || 0;\n  const tailCue = tailRefusalCueOf(body);\n  const anyCue = tailCue || refusalCueOf(body);\n  const offCue = (() => {\n    for (const re of OFF_CHARACTER_CUES) { const hit = re.exec(body); if (hit) return hit[0]; }\n    return '';\n  })();\n  const thin = deliveryIsThin({ text: body });\n  let outcome = 'delivered';\n  if (!body && calls === 0) outcome = 'empty_after_retry';\n  else if (tailCue) outcome = 'partial_refused';\n  return { outcome, ok: outcome === 'delivered', cue: anyCue, tailCue, offCue, thin, textChars: body.length, toolCalls: calls };\n}\n// [qqbot-patch:p1-delivery-classify] end"
+        }
+      ]
+    },
+    {
+      "path": "src/backend/standalone.mjs",
+      "blocks": [
+        {
+          "start": 18,
+          "end": 20,
+          "text": "// [qqbot-patch:p1-delivery-classify] begin\nimport { classifyDelivery } from '../audit-recovery-v2.js';\n// [qqbot-patch:p1-delivery-classify] end"
+        },
+        {
+          "start": 580,
+          "end": 582,
+          "text": "    // [qqbot-patch:p1-delivery-classify] begin\n    let toolCallCount = 0;\n    // [qqbot-patch:p1-delivery-classify] end"
+        },
+        {
+          "start": 688,
+          "end": 690,
+          "text": "    // [qqbot-patch:p1-delivery-classify] begin\n      const delivery = failure ? null : classifyDelivery({ text: finalText, toolCalls: toolCallCount });\n    // [qqbot-patch:p1-delivery-classify] end"
+        }
+      ]
+    }
+  ],
+  "replaces": [
+    "src/bridge.js：turn/end 的 completed 分支新增 delivery 读数与 appendActivity（单处插入，未单独圈块）。",
+    "src/backend/standalone.mjs：turn/end 的 reason 多了 delivery 字段。"
+  ]
+}

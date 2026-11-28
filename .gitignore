@@ -46,6 +46,19 @@ scripts/*
 !scripts/test-quiet-hours.mjs
 !scripts/test-model-failure.mjs
 !scripts/test-audit-recovery.mjs
+!scripts/test-bridge-lock.mjs
+!scripts/test-selfcheck.mjs
+!scripts/test-qzone-template-source.mjs
+!scripts/test-wake-queue.mjs
+!scripts/test-release.mjs
+!scripts/release.mjs
+!scripts/patch-check.mjs
+!scripts/patch-revert.mjs
+!scripts/patch-revert-drill.mjs
+!scripts/patch-snapshot.mjs
+!scripts/test-patch-ledger.mjs
+!scripts/test-agy-acp.mjs
+!scripts/test-antigravity-backend.mjs
 !scripts/restore-user-data.mjs
 
 # 含个人数据，不随仓库分发
@@ -61,7 +74,10 @@ roles/芹泽朝日.*
 roles/樋口円香.*
 
 # 本地工作区与移植工作区：体积巨大、含本机路径与个人资料
-work/
+# 例外：work/patches 是补丁台帐（每个手工改动块的原文与回退说明），
+# 它是给「上游发新版后怎么把自己的改动搬回去」用的，必须进仓库。
+work/*
+!work/patches/
 android-port/
 
 # 本地实施笔记：只留本机，不进仓库

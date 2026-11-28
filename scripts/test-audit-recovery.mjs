@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createStandaloneBackend } from '../src/backend/standalone.mjs';
-import { planAuditIsolation } from '../src/audit-recovery-v2.js';
+import { planAuditIsolation, classifyDelivery } from '../src/audit-recovery-v2.js';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-audit-recovery-'));
 const originalFetch = globalThis.fetch;
@@ -62,7 +62,7 @@ try {
   responses.push(() => ok('OLD-REPLY'));
   await prompt(backend, id, 'OLD-HISTORY');
   assert.equal((await events.next('turn/end')).reason.kind, 'completed');
-  responses.push(audit);
+  responses.push(audit, audit);
   const before = requests.length;
   await prompt(backend, id, 'FAILED-INPUT');
   const end = await events.next('turn/end');
@@ -70,7 +70,9 @@ try {
   assert.equal(end.reason.recovered, true);
   assert.equal(end.reason.blocked, false);
   assert.equal(end.reason.notify, false);
-  assert.equal(requests.length, before + 1);
+  // 第一次被拒先缩一次粒度（只发 system + 最新一条），再被拒才隔离。
+  assert.equal(requests.length, before + 2);
+  assert.equal(requests.at(-1).messages.length, 2);
   let disk = read(sessionPath(config, id));
   assert.deepEqual(disk.messages, []);
   assert.equal(disk.summary, '');
@@ -78,7 +80,7 @@ try {
   const archived = read(path.join(config.stateDir, 'standalone', disk.auditRecovery.archive));
   assert.match(JSON.stringify(archived), /FAILED-INPUT/);
   assert.match(JSON.stringify(archived), /OLD-HISTORY/);
-  check('审核只调用一次，先留档再清空历史与摘要，解除暂停');
+  check('审核先降粒度重试一次，再被拒才留档清空历史与摘要，解除暂停');
 
   responses.push(() => ok());
   await prompt(backend, id, 'NEW-INPUT');
@@ -100,11 +102,16 @@ try {
   assert.doesNotMatch(JSON.stringify(requests.at(-1)), /FAILED-INPUT|OLD-HISTORY/);
   check('重启后恢复标记持久化、旧上下文不复活');
 
+  const beforeAction = requests.length;
   responses.push(() => new Response(JSON.stringify({ choices: [{ message: { content: '', tool_calls: [{ id: 'original', type: 'function', function: { name: 'send', arguments: '{}' } }] } }] }), { status: 200 }), audit);
   await prompt(backend, id, 'ACTION-THEN-FAIL');
   const actionEnd = await events.next('turn/end');
   assert.equal(actionEnd.reason.recovered, true);
   assert.equal(actions, 1);
+  // 已经执行过工具的回合不再缩粒度：多出来的一次是正常第二步请求，
+  // 不是「只剩 system + 最新一条」的最小请求。
+  assert.equal(requests.length, beforeAction + 2);
+  assert.ok(requests.at(-1).messages.length > 2, '工具后失败不应缩成最小请求');
   disk = read(sessionPath(config, id));
   assert.match(JSON.stringify(read(path.join(config.stateDir, 'standalone', disk.auditRecovery.archive))), /already sent/);
   responses.push(() => ok());
@@ -112,7 +119,7 @@ try {
   await events.next('turn/end');
   assert.equal(actions, 1);
   assert.doesNotMatch(JSON.stringify(requests.at(-1)), /ACTION-THEN-FAIL|already sent/);
-  check('工具已执行后失败：执行记录留档且不重放动作');
+  check('工具已执行后失败：不缩粒度、执行记录留档且不重放动作');
   events.controller.abort();
 
   const legacyConfig = cfg('legacy');
@@ -137,7 +144,7 @@ try {
   const brokenEvents = follower(broken, brokenId);
   await brokenEvents.next('snapshot');
   fs.writeFileSync(path.join(failureConfig.stateDir, 'standalone', 'audit-recovery'), 'force ENOTDIR');
-  responses.push(audit);
+  responses.push(audit, audit);
   await prompt(broken, brokenId, 'DO-NOT-LOSE');
   const brokenEnd = await brokenEvents.next('turn/end');
   assert.equal(brokenEnd.reason.recovered, false);
@@ -193,6 +200,75 @@ try {
   assert.equal(toolPlan.cutoff, 12);
   assert.deepEqual(toolPlan.patch.recentMessages.map(m => m.seq), [13]);
   check('已通过工具展示且移出未读的消息仍按持久化水位隔离');
+
+  // ── P1 交付判定 ────────────────────────────────────────────────────────────
+  const deliveryConfig = cfg('delivery');
+  const deliveryBackend = createStandaloneBackend(deliveryConfig, { toolRegistry: tools });
+  const deliveryId = value(await deliveryBackend.sessions.create({})).sessionId;
+  const deliveryEvents = follower(deliveryBackend, deliveryId);
+  await deliveryEvents.next('snapshot');
+  responses.push(() => ok('今天也就这样吧，我先去睡了。'));
+  await prompt(deliveryBackend, deliveryId, 'SAY-SOMETHING');
+  const deliveryDone = await deliveryEvents.next('turn/end');
+  assert.equal(deliveryDone.reason.delivery.outcome, 'delivered');
+  assert.equal(deliveryDone.reason.delivery.ok, true);
+  responses.push(() => ok('先说这么多吧，剩下的明天补。抱歉，我不能接着往下写了。'));
+  await prompt(deliveryBackend, deliveryId, 'ASK-MORE');
+  const deliveryRefused = await deliveryEvents.next('turn/end');
+  assert.equal(deliveryRefused.reason.delivery.outcome, 'partial_refused');
+  assert.equal(deliveryRefused.reason.delivery.ok, false);
+  assert.match(deliveryRefused.reason.delivery.tailCue, /抱歉/);
+  deliveryEvents.controller.abort();
+  check('正常回合带 delivered；结尾把话收回来的假成功标成 partial_refused');
+
+  assert.equal(classifyDelivery({ text: '', toolCalls: 0 }).outcome, 'empty_after_retry');
+  assert.equal(classifyDelivery({ text: '', toolCalls: 2 }).outcome, 'delivered');
+  assert.equal(classifyDelivery({ text: 'ごめん、それはちょっと無理かも。また明日ね。' }).outcome, 'delivered');
+  assert.equal(classifyDelivery({ text: '作为AI我没有偏好，但今天想吃拉面，就这样定了。' }).outcome, 'delivered');
+  const offCue = classifyDelivery({ text: '作为AI我不能有偏好，不过拉面还是想吃的。' });
+  assert.equal(offCue.outcome, 'delivered');
+  assert.ok(offCue.offCue, '出戏信号应该被记录');
+  assert.equal(classifyDelivery({ text: '先说这些，剩下的我回头再补。不过这一部分我就不展开了。' }).outcome, 'partial_refused');
+  check('三分类：剧情拒绝与顺口提及不算半拒，只在结尾收回时才算');
+
+  // ── P3 降粒度重试 ──────────────────────────────────────────────────────────
+  const shrinkConfig = cfg('shrink');
+  const shrinkBackend = createStandaloneBackend(shrinkConfig, { toolRegistry: tools });
+  const shrinkId = value(await shrinkBackend.sessions.create({})).sessionId;
+  const shrinkEvents = follower(shrinkBackend, shrinkId);
+  await shrinkEvents.next('snapshot');
+  responses.push(() => ok('先热身一下，聊两句。'));
+  await prompt(shrinkBackend, shrinkId, 'WARMUP-WITH-HISTORY');
+  await shrinkEvents.next('turn/end');
+  responses.push(() => ok('嗯，还在。'));
+  await prompt(shrinkBackend, shrinkId, 'WARMUP-SECOND');
+  await shrinkEvents.next('turn/end');
+  const beforeShrink = requests.length;
+  assert.ok(requests.at(-1).messages.length > 2, '重试前应当带着历史');
+  responses.push(audit, () => ok('只说这一条：我在。'));
+  await prompt(shrinkBackend, shrinkId, 'SHRINK-ME');
+  const shrinkEnd = await shrinkEvents.next('turn/end');
+  assert.equal(shrinkEnd.reason.kind, 'completed');
+  assert.equal(shrinkEnd.reason.audit, undefined);
+  assert.equal(requests.length, beforeShrink + 2);
+  const shrunk = requests.at(-1).messages;
+  assert.equal(shrunk.length, 2);
+  assert.equal(shrunk[0].role, 'system');
+  assert.match(shrunk[0].content, /ROLE-KEEP/);
+  assert.equal(shrunk[1].role, 'user');
+  assert.match(shrunk[1].content, /SHRINK-ME/);
+  assert.doesNotMatch(JSON.stringify(shrunk), /WARMUP-WITH-HISTORY/);
+  check('审核被拒后降粒度重试只发 system + 最新一条，成功后不进入隔离');
+
+  responses.push(audit, audit);
+  await prompt(shrinkBackend, shrinkId, 'STILL-BAD');
+  const stillEnd = await shrinkEvents.next('turn/end');
+  assert.equal(stillEnd.reason.kind, 'failed');
+  assert.equal(stillEnd.reason.audit, true);
+  assert.equal(stillEnd.reason.recovered, true);
+  check('降粒度重试仍被拒才进入留档隔离');
+  shrinkEvents.controller.abort();
+
   assert.equal(responses.length, 0);
   console.log(`Passed ${checks} audit recovery integration scenarios.`);
 } finally {

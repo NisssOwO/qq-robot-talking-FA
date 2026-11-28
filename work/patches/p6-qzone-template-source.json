@@ -1,0 +1,41 @@
+{
+  "id": "p6-qzone-template-source",
+  "title": "说说模板的三档来源与指纹",
+  "why": "起因很具体：2026-11-15 说说突然不带中文，查了半天才发现面板显示「默认」而实际跑的是 config.json 里一份旧的自定义模板——「写的」和「生效的」是两件事，面板却只显示前者。\n改成三档来源（面板 > 文件 > 代码默认）+ sha256 前 8 位指纹 + 字数行数，被压住的那份要显式提示「想用文件那份就清空再保存」。\n优先级选面板优先：保存是显式动作，文件是隐性的；文件反压面板会导致「改完没生效且找不到原因」，更难查。\nisDefault 判的是「生效内容是否等于默认」而不是来源，否则面板存了一份跟默认逐字相同的模板也会显示成自定义。",
+  "createdAt": "2026-11-20T04:20:30.067Z",
+  "files": [
+    {
+      "path": "src/qzone-prompt.mjs",
+      "blocks": [
+        {
+          "start": 16,
+          "end": 18,
+          "text": "// [qqbot-patch:p6-qzone-template-source] begin\nimport { createHash } from 'node:crypto';\n// [qqbot-patch:p6-qzone-template-source] end"
+        },
+        {
+          "start": 114,
+          "end": 190,
+          "text": "// [qqbot-patch:p6-qzone-template-source] begin\n// ── 模板生效来源（P6）────────────────────────────────────────────────────────\n//\n// 为什么要这一段：说说模板有两份来源（代码里的默认、面板存进 config.json 的那份），\n// 加上文件覆盖一共三档。2026-11-15 那次「说说突然不带中文」排查了半天，真正的\n// 原因不是代码而是**谁在生效**没人说得清 —— 面板显示「默认」，实际跑的是面板里\n// 一份早就存下的自定义模板。\n//\n// 所以这里把「谁生效」变成可以显示的数据：来源、指纹（sha256 前 8 位）、字数、\n// 以及「另一份也写了但被压住」的提醒。指纹是给人对照的，不参与任何判定。\n\n/** 文件覆盖的位置（相对程序根目录）。不存在就是没有文件覆盖。 */\nexport const QZONE_PROMPT_FILE_REL = 'prompts/qzone-prompt.md';\n\n/** 一段模板的指纹：来源不同的两份是否逐字相同，看 hash 就够了。 */\nexport function templateFingerprint(text) {\n  const s = typeof text === 'string' ? text : '';\n  if (!s) return { hash: '', chars: 0, lines: 0 };\n  return {\n    hash: createHash('sha256').update(s, 'utf8').digest('hex').slice(0, 8),\n    chars: s.length,\n    lines: s.split('\\n').length,\n  };\n}\n\n/**\n * 解析「最终用哪一份模板」。\n *\n * 优先级：面板 > 文件 > 默认。\n * 为什么面板赢：面板保存是一次显式的用户动作；如果文件能压过面板，用户在面板里改完\n * 发现没生效、还找不到原因（文件是隐性的），比反过来更难受。两边都有且不一样时\n * `shadowed` 为 true，面板会把被压住的那份标出来，让人知道该删哪个。\n *\n * @param {object} input { panel, file, filePath }\n * @returns {object} { source, text, hash, chars, isDefault, panel, file, default, shadowed, shadowedBy }\n */\nexport function resolveTemplate(input = {}) {\n  const panelText = normalizeTemplate(input.panel);\n  const fileText = normalizeTemplate(input.file);\n  const filePath = String(input.filePath ?? '');\n  const dflt = templateFingerprint(DEFAULT_QZONE_PROMPT);\n  const panel = { ...templateFingerprint(panelText), present: !!panelText };\n  const file = { ...templateFingerprint(fileText), present: !!fileText, path: filePath };\n\n  let source = 'default';\n  let text = DEFAULT_QZONE_PROMPT;\n  if (panelText) { source = 'panel'; text = panelText; }\n  else if (fileText) { source = 'file'; text = fileText; }\n\n  const active = templateFingerprint(text);\n  const shadowed = !!(panelText && fileText && panelText !== fileText);\n  return {\n    source,\n    text,\n    hash: active.hash,\n    chars: active.chars,\n    lines: active.lines,\n    // 「生效内容是否等于代码里的默认」。注意和 source 不同：面板存了一份和默认逐字相同的\n    // 模板时，source=panel 但 isDefault=true —— 面板据此提示「可以恢复默认，升级能跟着变」。\n    isDefault: text.trim() === DEFAULT_QZONE_PROMPT.trim(),\n    panel,\n    file,\n    default: { ...dflt, present: true },\n    shadowed,\n    // 被压住的是哪一份（只有 shadowed 时才有意义）\n    shadowedBy: shadowed ? 'file' : '',\n  };\n}\n\n/** 面板上那一行「生效来源」的短文案。纯字符串，方便单测与两边复用。 */\nexport function describeSource(resolved) {\n  const r = resolved || {};\n  if (r.source === 'panel') return r.isDefault ? '面板（与默认一致）' : '面板自定义';\n  if (r.source === 'file') return '文件覆盖';\n  return '默认';\n}\n// [qqbot-patch:p6-qzone-template-source] end"
+        }
+      ]
+    },
+    {
+      "path": "app/ui.html",
+      "blocks": [
+        {
+          "start": 2105,
+          "end": 2107,
+          "text": "<!-- [qqbot-patch:p6-qzone-template-source] begin -->\n        <div class=\"hint\" id=\"qz-prompt-source\" style=\"white-space:pre-wrap\"></div>\n<!-- [qqbot-patch:p6-qzone-template-source] end -->"
+        },
+        {
+          "start": 2268,
+          "end": 2285,
+          "text": "  // [qqbot-patch:p6-qzone-template-source] begin\n  if ($('qz-prompt-source')) {\n    const bits = [];\n    const filePath = String(pm?.file?.path ?? 'prompts/qzone-prompt.md');\n    bits.push(pm && pm.hash\n      ? `生效：sha256 ${pm.hash} · ${pm.chars} 字 · ${pm.lines} 行`\n      : '生效：读不到模板信息');\n    if (pm?.source === 'file') bits.push(`来自 ${filePath}（在这个框里保存会改成用面板这份）`);\n    else if (pm?.source === 'panel') bits.push('来自面板（存在 config.json 里）');\n    else bits.push('来自代码里的默认模板');\n    if (pm?.shadowed) {\n      bits.push(`注意：${filePath} 里还有一份不同的（sha256 ${pm.file?.hash ?? '?'} · ${String(pm.file?.chars ?? 0)} 字），当前用的是面板这份。想用文件那份，就把上面的框清空再保存。`);\n    }\n    const defHash = pm?.defaultMeta?.hash;\n    if (defHash && pm?.hash && pm.hash !== defHash) bits.push(`（默认模板是 sha256 ${defHash}）`);\n    $('qz-prompt-source').textContent = bits.join('\\n');\n  }\n  // [qqbot-patch:p6-qzone-template-source] end"
+        }
+      ]
+    }
+  ],
+  "replaces": [
+    "app/ui.html：qzFill 里 qz-prompt-state 的文案改成按 pm.source 三分支（原来是 st.promptIsDefault 二元）。"
+  ]
+}

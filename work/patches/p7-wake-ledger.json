@@ -1,0 +1,42 @@
+{
+  "id": "p7-wake-ledger",
+  "title": "唤醒队列的可见记录",
+  "why": "连发两条只回一句、或者干脆没回，用户看不到中间发生过什么——那些全在日志里。\n这里加一个内存环形队列（60 条、不落盘：这是瞬时事实，重启后留下的过期数据比没有更误导），记五类事件：stash（会话忙暂存）、upgrade（合并窗口内升级）、replay（补发）、skip（跳过，已被当前回合读到）、timer（补排定时器）。\n同时修正排序：同优先级改成按 seq 升序——旧逻辑取最新的，会把先说出口的主句顶掉。跨优先级仍然取高优先（不为了顺序牺牲唤醒原因）。\n没做真正的 steer（打断正在生成的回合）：那要改上游会话控制，风险远大于收益。",
+  "createdAt": "2026-11-20T04:20:30.068Z",
+  "files": [
+    {
+      "path": "src/bridge.js",
+      "blocks": [
+        {
+          "start": 2893,
+          "end": 2905,
+          "text": "  // [qqbot-patch:p7-wake-ledger] begin\n  // 唤醒队列的可见记录（P7）：繁忙暂存、合并窗口升级、补发、跳过都留一条。\n  // 只放内存、重启清空 —— 它回答的是「刚才那一阵到底发生了什么」，不是历史档案；\n  // 写进 state 只会让「谁在什么时候被压住」这种瞬时事实变成要清理的垃圾。\n  const WAKE_LEDGER_MAX = 60;\n  const wakeLedger = [];\n  function noteWakeEvent(key, kind, detail = {}) {\n    try {\n      wakeLedger.push({ at: Date.now(), key: String(key ?? ''), kind: String(kind), ...detail });\n      if (wakeLedger.length > WAKE_LEDGER_MAX) wakeLedger.splice(0, wakeLedger.length - WAKE_LEDGER_MAX);\n    } catch {}\n  }\n  // [qqbot-patch:p7-wake-ledger] end"
+        },
+        {
+          "start": 4024,
+          "end": 4028,
+          "text": "            // [qqbot-patch:p7-wake-ledger] begin\n            // 唤醒队列的最近动静（P7）：暂存 / 合并升级 / 补发 / 跳过 / 定时器补排。\n            // 只给操作者面板看，不进模型上下文。\n            wakeLedger: wakeLedger.slice(-30),\n            // [qqbot-patch:p7-wake-ledger] end"
+        }
+      ]
+    },
+    {
+      "path": "app/ui.html",
+      "blocks": [
+        {
+          "start": 826,
+          "end": 828,
+          "text": "<!-- [qqbot-patch:p7-wake-ledger] begin -->\n  <div class=\"hint\" id=\"live-ledger\" style=\"white-space:pre-wrap;border-top:1px dashed var(--line,#2a2f38);margin:0 16px;padding:10px 0 12px\"></div>\n<!-- [qqbot-patch:p7-wake-ledger] end -->"
+        },
+        {
+          "start": 3261,
+          "end": 3311,
+          "text": "// [qqbot-patch:p7-wake-ledger] begin\n// 唤醒原因带子类型（keyword:小鲸鱼），显示成「关键词(小鲸鱼)」，别把子类型丢了。\nfunction wakeReasonLabel(reason) {\n  const s = String(reason ?? '');\n  if (!s) return '—';\n  const at = s.indexOf(':');\n  const base = at >= 0 ? s.slice(0, at) : s;\n  const sub = at >= 0 ? s.slice(at + 1) : '';\n  const zh = WAKE_REASON[base] || base;\n  return sub ? zh + '(' + sub + ')' : zh;\n}\n\nfunction shortKey(key) {\n  return String(key ?? '').replace('group:', '群 ').replace('private:', '私聊 ');\n}\n\n// 唤醒队列的可见记录（P7）。之前这些只写进日志：连说两句、它只回一句，\n// 用户完全看不到中间发生过「暂存 / 合并 / 跳过一次补发」。\nfunction renderWakeLedger(rows) {\n  const box = $('live-ledger');\n  if (!box) return;\n  const list = Array.isArray(rows) ? rows.slice(-8).reverse() : [];\n  if (!list.length) {\n    box.textContent = '队列：最近没有暂存或降级。';\n    return;\n  }\n  const lines = list.map(function (e) {\n    const t = new Date(Number(e.at) || 0).toTimeString().slice(0, 5);\n    const k = shortKey(e.key);\n    if (e.kind === 'stash') {\n      const what = e.manual ? '手动搭话排队' : '暂存 ' + wakeReasonLabel(e.reason) + '@seq' + (e.seq ?? 0);\n      return t + '  ' + k + '  会话忙（' + (e.busy || '未知') + '），' + what + '（队列 ' + (e.queued ?? 1) + ' 条）';\n    }\n    if (e.kind === 'upgrade') {\n      return t + '  ' + k + '  合并窗口内升级：' + wakeReasonLabel(e.from) + ' → ' + wakeReasonLabel(e.to);\n    }\n    if (e.kind === 'replay') {\n      const merged = Number(e.merged) > 1 ? '（合并 ' + e.merged + ' 条，最早 seq' + (e.oldestSeq ?? 0) + '）' : '';\n      return t + '  ' + k + '  补发 ' + wakeReasonLabel(e.reason) + '@seq' + (e.seq ?? 0) + merged;\n    }\n    if (e.kind === 'skip') {\n      return t + '  ' + k + '  跳过补发：' + (e.merged ?? 0) + ' 条已被当前回合读到';\n    }\n    if (e.kind === 'timer') {\n      return t + '  ' + k + '  补排定时器：' + ((e.reasons || []).map(wakeReasonLabel).join(' / ') || '—');\n    }\n    return t + '  ' + k + '  ' + String(e.kind || '');\n  });\n  box.textContent = '队列（最近 8 条，新的在上）：\\n' + lines.join('\\n');\n}\n// [qqbot-patch:p7-wake-ledger] end"
+        }
+      ]
+    }
+  ],
+  "replaces": [
+    "src/bridge.js：replayPendingWakeReasonsV2 的比较器整体改写；三处 pendingWakeReasons.push 各补一行 noteWakeEvent（push 本身未动）。",
+    "app/ui.html：WAKE_REASON 表补四行（keyword / speaker / timeout / bootstrap）；loadLive 末尾补一次 renderWakeLedger 调用。"
+  ]
+}

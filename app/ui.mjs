@@ -13,6 +13,9 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import http from 'node:http';
+// [qqbot-patch:p5-selfcheck] begin
+import os from 'node:os';
+// [qqbot-patch:p5-selfcheck] end
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, execFile } from 'node:child_process';
@@ -21,6 +24,13 @@ import * as official from '../src/official-channel.mjs';
 import { isQQNTPath, readQQNTRoot, pickQQNTPath } from '../src/qq-detect.mjs';
 import { writePort, portOf } from '../src/ports.mjs';
 import { normalizeThinking, THINKING_LEVELS } from '../src/llm-params.mjs';
+// [qqbot-patch:p5-selfcheck] begin
+import { buildChecks } from '../src/selfcheck.mjs';
+// [qqbot-patch:p5-selfcheck] end
+import { parseLock, judgeLock, describeLock, processStartTime } from '../src/bridge-lock.mjs';
+// [qqbot-patch:p11-antigravity-quota] begin
+import { parseUsageOutput, parseCreditsOutput, geminiQuota, evaluateQuota } from '../src/backend/agy-quota.mjs';
+// [qqbot-patch:p11-antigravity-quota] end
 
 const APP_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(APP_DIR, '..');
@@ -103,6 +113,69 @@ function readConfig() {
     return null;
   }
 }
+
+// [qqbot-patch:p11-antigravity-quota] begin
+// Antigravity 额度：另起一个 `agy -p /usage` 短进程读表格。
+// 为什么不用 ACP 会话里跑斜杠命令——那会把 `/usage` 当成一轮对话塞进上下文，
+// 机器人之后说话就会带着这段噪声。CLI 打印模式每次约 3 秒，5 分钟内复用结果。
+const QUOTA_TTL_MS = 5 * 60 * 1000;
+let quotaCache = { at: 0, value: null };
+
+function runAgyOnce(exe, prompt, proxy, timeoutMs = 30000) {
+  return new Promise((resolve, reject) => {
+    const env = { ...process.env };
+    if (proxy) {
+      env.HTTP_PROXY = proxy;
+      env.HTTPS_PROXY = proxy;
+    }
+    const child = spawn(exe, ['-p', prompt], { env, windowsHide: true });
+    let out = '';
+    let errText = '';
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* 已经退了 */ }
+      reject(new Error(`agy ${prompt} 超时（${Math.round(timeoutMs / 1000)}s）`));
+    }, timeoutMs);
+    child.stdout.on('data', (b) => { out += b.toString(); });
+    child.stderr.on('data', (b) => { errText += b.toString(); });
+    child.on('error', (error) => { clearTimeout(timer); reject(error); });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0 && !out.trim()) {
+        reject(new Error(`agy 退出码 ${code}：${errText.trim().slice(0, 200) || '无输出'}`));
+        return;
+      }
+      resolve(out);
+    });
+  });
+}
+
+async function antigravityQuota({ force = false } = {}) {
+  if (!force && Date.now() - quotaCache.at < QUOTA_TTL_MS && quotaCache.value) return quotaCache.value;
+  const cfg = readConfig();
+  const ag = cfg?.antigravity ?? {};
+  const exe = ag.exe || path.join(process.env.LOCALAPPDATA || '', 'agy', 'bin', 'agy.exe');
+  const proxy = ag.proxy || 'http://127.0.0.1:7890';
+  if (!fs.existsSync(exe)) throw new Error(`没找到 agy：${exe}`);
+  const usageText = await runAgyOnce(exe, '/usage', proxy);
+  const parsed = parseUsageOutput(usageText);
+  let credits = null;
+  try {
+    credits = parseCreditsOutput(await runAgyOnce(exe, '/credits', proxy));
+  } catch { /* credits 读不到不影响额度判断 */ }
+  const value = {
+    at: Date.now(),
+    exe,
+    proxy,
+    model: ag.model ?? null,
+    groups: parsed.groups,
+    gemini: geminiQuota(parsed),
+    credits,
+    verdict: evaluateQuota({ parsed, credits, now: Date.now() })
+  };
+  quotaCache = { at: value.at, value };
+  return value;
+}
+// [qqbot-patch:p11-antigravity-quota] end
 
 function writeConfig(cfg) {
   const before = String(readConfig()?.snowluma?.accessToken || '').trim();
@@ -1240,6 +1313,119 @@ async function stopGateway() {
   return gatewayKind() === 'snowluma' ? stopSnowLuma() : stopNapCat();
 }
 
+// [qqbot-patch:p5-selfcheck] begin
+// ── 分层自检（P5）──────────────────────────────────────────
+// 判定逻辑在 src/selfcheck.mjs（纯函数、可单测），这里只负责「把事实探出来」。
+// 三处探测都带缓存：status() 会被页面轮询，而 netsh / PowerShell / 写测试都不便宜。
+
+/** Windows 动态保留段（Hyper-V / WSL / winnat 每次开机重划）。60 秒缓存。 */
+let excludedCache = { at: 0, ranges: [] };
+async function readExcludedPorts() {
+  if (process.platform !== 'win32') return [];
+  if (Date.now() - excludedCache.at < 60_000) return excludedCache.ranges;
+  const out = await new Promise((resolve) => {
+    execFile('netsh', ['interface', 'ipv4', 'show', 'excludedportrange', 'protocol=tcp'], { timeout: 5000 },
+      (error, stdout) => resolve(error ? '' : String(stdout ?? '')));
+  });
+  const ranges = [];
+  for (const line of out.split(/\r?\n/)) {
+    // 行形如 `      1123        1222      `，管理员手工排除的那几行末尾带 `*`（`50000 50059 *`）。
+    // 两种都要认：手工排除同样会挡住 bind。
+    const m = line.match(/^\s*(\d+)\s+(\d+)\s*\*?\s*$/);
+    if (m) ranges.push({ from: Number(m[1]), to: Number(m[2]) });
+  }
+  excludedCache = { at: Date.now(), ranges };
+  return ranges;
+}
+
+/** 目录能不能写。10 秒缓存，探测文件写完立刻删掉，不在 state 里留垃圾。 */
+const writableCache = new Map();
+function probeWritable(dir) {
+  const hit = writableCache.get(dir);
+  if (hit && Date.now() - hit.at < 10_000) return hit.ok;
+  let ok = false;
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const probe = path.join(dir, `.selfcheck-${process.pid}-${Date.now()}`);
+    fs.writeFileSync(probe, 'ok');
+    fs.unlinkSync(probe);
+    ok = true;
+  } catch { ok = false; }
+  writableCache.set(dir, { at: Date.now(), ok });
+  return ok;
+}
+
+/**
+ * 锁文件的事实。复用 P4 的判定（`src/bridge-lock.mjs`），所以面板看到的结论
+ * 和桥接启动时的结论是同一套 —— 两边判定标准不会越走越远。
+ * 缓存按文件内容，内容没变就不重复跑 PowerShell（查出生时间要 400ms 左右）。
+ */
+let lockCache = { raw: null, portBusy: null, result: null };
+function lockFacts(portBusy) {
+  let raw = null;
+  try { raw = fs.readFileSync(path.join(STATE_DIR, 'bridge.lock'), 'utf8'); } catch { raw = null; }
+  if (raw === null) return { present: false };
+  if (lockCache.raw === raw && lockCache.portBusy === portBusy && lockCache.result) return lockCache.result;
+  const lock = parseLock(raw);
+  const pid = Number(lock.pid) || 0;
+  let alive = true;
+  if (Number.isInteger(pid) && pid > 0) {
+    try { process.kill(pid, 0); } catch (error) { alive = error.code === 'EPERM'; }
+  }
+  const verdict = judgeLock({ ...lock, alive }, {
+    portInUse: () => !!portBusy, startTimeOf: processStartTime, host: os.hostname()
+  });
+  const result = { present: true, desc: describeLock(lock), verdict };
+  lockCache = { raw, portBusy, result };
+  return result;
+}
+
+async function collectSelfCheck({ cfg, gateway, botAlive }) {
+  const excluded = await readExcludedPorts();
+  let heartbeatAt = 0;
+  try {
+    heartbeatAt = Number(JSON.parse(fs.readFileSync(path.join(STATE_DIR, 'bridge-heartbeat.json'), 'utf8'))?.at) || 0;
+  } catch { heartbeatAt = 0; }
+  return buildChecks({
+    now: Date.now(),
+    platform: process.platform,
+    gateway: {
+      kind: gateway.kind,
+      label: gateway.label,
+      installed: gateway.installed,
+      running: gateway.running,
+      webui: gateway.webui,
+      webuiPort: gateway.webuiPort,
+      onebotHttp: gateway.onebotHttp,
+      onebotWs: gateway.onebotWs
+    },
+    bot: { running: !!botAlive, heartbeatAt },
+    lock: lockFacts(!!botAlive),
+    config: {
+      hasKey: !!String(cfg?.llm?.apiKey ?? '').trim(),
+      model: String(cfg?.llm?.model ?? ''),
+      baseUrl: String(cfg?.llm?.baseUrl ?? '')
+    },
+    fs: {
+      stateWritable: probeWritable(STATE_DIR),
+      auditWritable: probeWritable(path.join(STATE_DIR, 'audit-recovery'))
+    },
+    // [qqbot-patch:p11-antigravity-quota] begin
+    // 只有面板点过「查询额度」之后才有值；没查过就传 null，自检不拿它说事。
+    quota: quotaCache.value
+      ? {
+        level: quotaCache.value.verdict?.level ?? 'ok',
+        weekly: quotaCache.value.gemini?.weekly ?? null,
+        fiveHour: quotaCache.value.gemini?.fiveHour ?? null,
+        reason: quotaCache.value.verdict?.reason ?? ''
+      }
+      : null,
+    // [qqbot-patch:p11-antigravity-quota] end
+    excluded
+  });
+}
+// [qqbot-patch:p5-selfcheck] end
+
 async function status() {
   const cfg = readConfig();
   // 两个网关的 WebUI 端口不同（SnowLuma 5099 / NapCat 6099），只探当前选中的那个，
@@ -1276,10 +1462,23 @@ async function status() {
     // NapCat 靠注入 QQ 工作；QQ 没开时灯是黄的而不是绿。
     needsQQ: kind === 'napcat'
   };
+  // 自检自己出错不该让整个 status 500：面板连状态都读不到，比红灯糟得多。
+  let selfCheck = null;
+  try {
+    selfCheck = await collectSelfCheck({ cfg, gateway: gatewayState, botAlive });
+  } catch (error) {
+    selfCheck = {
+      checks: [],
+      summary: { ok: 0, warn: 0, fail: 0, headline: `自检本身出错：${error?.message ?? error}` }
+    };
+  }
   return {
     // 新键：界面一律读它。snowluma 保留成同一份内容，避免旧页面/旧调用方拿到 undefined。
     gateway: gatewayState,
     snowluma: gatewayState,
+    // 自检清单：{ checks: [{id,label,level,detail,why,fix}], summary: {ok,warn,fail,headline} }
+    // 页面只负责画，判定全在后端，免得两边标准越走越远。
+    selfCheck,
     // 只有「网关起来了但 OneBot 没开」时才有值，前端拿到就直接显示
     gatewayHint,
     bot: { running: !!botAlive, pid: children.bot?.pid ?? null },
@@ -1337,7 +1536,12 @@ async function status() {
           hasConsoleToken: !!String(cfg.consoleToken ?? '').trim(),
           // 后端是 standalone（直连模型 API，默认）还是 dsh（连 DeepSeek Harness）。
           // 选 dsh 时端口每次都会变，界面上要给"检测端口"的按钮。
-          backend: cfg.backend === 'dsh' ? 'dsh' : 'standalone',
+          backend: cfg.backend === 'antigravity' ? 'antigravity' : (cfg.backend === 'dsh' ? 'dsh' : 'standalone'),
+    antigravity: {
+      model: String(cfg?.antigravity?.model ?? 'gemini-3.8-flash-medium'),
+      proxy: String(cfg?.antigravity?.proxy ?? ''),
+      exe: String(cfg?.antigravity?.exe ?? '')
+    },
           dsh: {
             baseUrl: cfg.dsh?.baseUrl ?? '',
             hasToken: !!String(cfg.dsh?.authToken ?? '').trim()
@@ -1885,6 +2089,18 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'GET' && sub === 'status') {
         return json(res, 200, { ok: true, ...(await status()) });
       }
+      // [qqbot-patch:p11-antigravity-quota] begin
+      // 额度单独一个接口：一次要 6 秒左右（要跑 /usage + /credits），
+      // 不能塞进每 2.5 秒轮询的 /status。
+      if (req.method === 'GET' && sub === 'antigravity/quota') {
+        try {
+          const value = await antigravityQuota({ force: url.searchParams.get('force') === '1' });
+          return json(res, 200, { ok: true, ...value });
+        } catch (error) {
+          return json(res, 200, { ok: false, error: String(error?.message ?? error) });
+        }
+      }
+      // [qqbot-patch:p11-antigravity-quota] end
       // 版本与更新：单独一个接口，因为它要联网查 GitHub 最新版（带 6 小时缓存），
       // 不能拖慢每 2.5 秒轮询一次的 /status。
       if (req.method === 'GET' && sub === 'version') {

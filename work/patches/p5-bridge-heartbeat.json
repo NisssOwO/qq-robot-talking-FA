@@ -1,0 +1,21 @@
+{
+  "id": "p5-bridge-heartbeat",
+  "title": "桥接心跳文件：区分「进程在」和「进程在干活」",
+  "why": "面板原来只能探端口猜桥接死活。加一个 60 秒刷新的心跳文件，自检就能区分「端口通但主循环卡死」和「真活着」。\n写失败一律吞掉——心跳不该影响主流程。timer.unref() 让心跳不拖住进程退出。",
+  "createdAt": "2026-11-20T04:20:30.066Z",
+  "files": [
+    {
+      "path": "src/bridge.js",
+      "blocks": [
+        {
+          "start": 1323,
+          "end": 1350,
+          "text": "// [qqbot-patch:p5-bridge-heartbeat] begin\n// ── 心跳 ─────────────────────────────────────────────────────────────────────\n// 为什么需要它：探端口只能证明「有人 bind 着这个端口」，证明不了那个进程还在干活。\n// 同步大文件读写、死循环、被挂起的进程都能让端口一直通着却什么都不处理 ——\n// 面板看到的情况就是「消息进来了，机器人一个字不回」。\n//\n// 每分钟写一次 `{at, pid, uptimeSec}`，写失败一律吞掉：心跳是诊断设施，\n// 绝不该因为它自己出问题而影响收发消息。定时器 unref，不拖住进程退出。\nconst HEARTBEAT_FILE = path.join(STATE_DIR, 'bridge-heartbeat.json');\nconst HEARTBEAT_INTERVAL_MS = 60_000;\n\nfunction writeHeartbeat() {\n  try {\n    atomicWriteJson(HEARTBEAT_FILE, {\n      at: Date.now(),\n      pid: process.pid,\n      uptimeSec: Math.round(process.uptime())\n    });\n  } catch { /* 心跳写不进去不影响运行，面板那边会显示成「心跳过期」 */ }\n}\n\nfunction startHeartbeat() {\n  writeHeartbeat();\n  const timer = setInterval(writeHeartbeat, HEARTBEAT_INTERVAL_MS);\n  timer.unref?.();\n  return timer;\n}\n// [qqbot-patch:p5-bridge-heartbeat] end"
+        }
+      ]
+    }
+  ],
+  "replaces": [
+    "无（纯新增）。调用点在 acquireLock(); loadState(); 之后。"
+  ]
+}

@@ -3,6 +3,8 @@
 // 两个实现：
 //   - dsh.mjs        → 连正在运行的 DeepSeek Harness（Web API + remote.mux 事件流）
 //   - standalone.mjs → 自建 agent 运行时（直连 OpenAI 兼容 / Responses / Anthropic 接口）
+//   - antigravity-acp.mjs → 走官方 `agy acp`（Agent Client Protocol），用 Antigravity 订阅额度
+//     当模型；上下文由 agy 维护，额度见底时被动降级到 standalone。
 //
 // 为什么接口**长得像 DSH**：bridge.js 有 60 多处调用 `api.workspace.create` /
 // `api.sessions.prompt` / `api.events.follow` / `api.respond`，并且 pumpMux 直接消费
@@ -30,6 +32,7 @@
 
 import { createDshBackend } from './dsh.mjs';
 import { createStandaloneBackend } from './standalone.mjs';
+import { createAntigravityBackend } from './antigravity-acp.mjs';
 
 /**
  * @param {object} cfg  bridge.js 的 loadConfig() 结果
@@ -41,7 +44,8 @@ export function createBackend(cfg, options = {}) {
   const kind = String(cfg?.backend ?? 'dsh').trim().toLowerCase();
   if (kind === 'dsh') return createDshBackend(cfg);
   if (kind === 'standalone') return createStandaloneBackend(cfg, options);
-  throw new Error(`config.json 的 backend "${cfg?.backend}" 未知：只支持 "dsh" 或 "standalone"`);
+  if (kind === 'antigravity' || kind === 'antigravity-acp') return createAntigravityBackend(cfg, options);
+  throw new Error(`config.json 的 backend "${cfg?.backend}" 未知：只支持 "dsh"、"standalone" 或 "antigravity"`);
 }
 
 /** RpcResponse 成功形状；standalone 侧的每个方法都要包成这个。 */

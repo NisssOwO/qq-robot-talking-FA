@@ -13,6 +13,10 @@
 // 纯函数、零依赖，方便单测。占位符只有下面这几个，认不出来的 `{xxx}` 原样保留，
 // 方便使用者自己在模板里写注释（不会因为写了个 `{注意}` 就把整段吞掉）。
 
+// [qqbot-patch:p6-qzone-template-source] begin
+import { createHash } from 'node:crypto';
+// [qqbot-patch:p6-qzone-template-source] end
+
 export const QZONE_PROMPT_MAX = 8000;
 
 /** 模板里认的占位符：key 是占位符名字（不含花括号），desc 给面板做提示。 */
@@ -106,3 +110,81 @@ export function isDefaultTemplate(value) {
 export function placeholdersHint() {
   return QZONE_PLACEHOLDERS.map((p) => `{${p.key}}：${p.desc}`).join('\n');
 }
+
+// [qqbot-patch:p6-qzone-template-source] begin
+// ── 模板生效来源（P6）────────────────────────────────────────────────────────
+//
+// 为什么要这一段：说说模板有两份来源（代码里的默认、面板存进 config.json 的那份），
+// 加上文件覆盖一共三档。2026-11-15 那次「说说突然不带中文」排查了半天，真正的
+// 原因不是代码而是**谁在生效**没人说得清 —— 面板显示「默认」，实际跑的是面板里
+// 一份早就存下的自定义模板。
+//
+// 所以这里把「谁生效」变成可以显示的数据：来源、指纹（sha256 前 8 位）、字数、
+// 以及「另一份也写了但被压住」的提醒。指纹是给人对照的，不参与任何判定。
+
+/** 文件覆盖的位置（相对程序根目录）。不存在就是没有文件覆盖。 */
+export const QZONE_PROMPT_FILE_REL = 'prompts/qzone-prompt.md';
+
+/** 一段模板的指纹：来源不同的两份是否逐字相同，看 hash 就够了。 */
+export function templateFingerprint(text) {
+  const s = typeof text === 'string' ? text : '';
+  if (!s) return { hash: '', chars: 0, lines: 0 };
+  return {
+    hash: createHash('sha256').update(s, 'utf8').digest('hex').slice(0, 8),
+    chars: s.length,
+    lines: s.split('\n').length,
+  };
+}
+
+/**
+ * 解析「最终用哪一份模板」。
+ *
+ * 优先级：面板 > 文件 > 默认。
+ * 为什么面板赢：面板保存是一次显式的用户动作；如果文件能压过面板，用户在面板里改完
+ * 发现没生效、还找不到原因（文件是隐性的），比反过来更难受。两边都有且不一样时
+ * `shadowed` 为 true，面板会把被压住的那份标出来，让人知道该删哪个。
+ *
+ * @param {object} input { panel, file, filePath }
+ * @returns {object} { source, text, hash, chars, isDefault, panel, file, default, shadowed, shadowedBy }
+ */
+export function resolveTemplate(input = {}) {
+  const panelText = normalizeTemplate(input.panel);
+  const fileText = normalizeTemplate(input.file);
+  const filePath = String(input.filePath ?? '');
+  const dflt = templateFingerprint(DEFAULT_QZONE_PROMPT);
+  const panel = { ...templateFingerprint(panelText), present: !!panelText };
+  const file = { ...templateFingerprint(fileText), present: !!fileText, path: filePath };
+
+  let source = 'default';
+  let text = DEFAULT_QZONE_PROMPT;
+  if (panelText) { source = 'panel'; text = panelText; }
+  else if (fileText) { source = 'file'; text = fileText; }
+
+  const active = templateFingerprint(text);
+  const shadowed = !!(panelText && fileText && panelText !== fileText);
+  return {
+    source,
+    text,
+    hash: active.hash,
+    chars: active.chars,
+    lines: active.lines,
+    // 「生效内容是否等于代码里的默认」。注意和 source 不同：面板存了一份和默认逐字相同的
+    // 模板时，source=panel 但 isDefault=true —— 面板据此提示「可以恢复默认，升级能跟着变」。
+    isDefault: text.trim() === DEFAULT_QZONE_PROMPT.trim(),
+    panel,
+    file,
+    default: { ...dflt, present: true },
+    shadowed,
+    // 被压住的是哪一份（只有 shadowed 时才有意义）
+    shadowedBy: shadowed ? 'file' : '',
+  };
+}
+
+/** 面板上那一行「生效来源」的短文案。纯字符串，方便单测与两边复用。 */
+export function describeSource(resolved) {
+  const r = resolved || {};
+  if (r.source === 'panel') return r.isDefault ? '面板（与默认一致）' : '面板自定义';
+  if (r.source === 'file') return '文件覆盖';
+  return '默认';
+}
+// [qqbot-patch:p6-qzone-template-source] end
