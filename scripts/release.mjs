@@ -409,7 +409,16 @@ async function main() {
         let existsTag = '';
         try { existsTag = git(['tag', '-l', tagName]); } catch { /* 没 git 也不阻塞 preflight */ }
         console.log(`  tag ${tagName} ${existsTag ? '已存在（tag 阶段会跳过创建）' : '还不存在'}`);
-        state.assets = assets.map(({ kind, name, size, sha256 }) => ({ kind, name, size, sha256, assetId: null }));
+        state.assets = assets.map(({ kind, name, size, sha256, localPath }) => ({
+          kind,
+          name,
+          size,
+          sha256,
+          // 本地路径必须存下来：upload 阶段可能是另一次进程（--from upload），
+          // 只靠 name 重新拼路径会在版本号或资产名变体上出错。
+          localPath: path.relative(ROOT, localPath),
+          assetId: null,
+        }));
         state.stages.preflight = { at: new Date().toISOString(), ok: true };
         writeState(version, state);
       }
@@ -518,8 +527,13 @@ async function main() {
             console.log(`  先删同名资产 id=${same.id}`);
             await withRetry(() => client.deleteAsset(opts.repo, same.id), { retries: 2 });
           }
+          // 本地路径优先用 state 里存的（--from upload 续跑时靠它），
+          // 老状态文件没有这个字段时按 specs 重算，最后才退到 ROOT 相对路径。
+          const spec = specs.find((s) => s.name === a.name);
+          const localFile = spec?.localPath || (a.localPath ? path.resolve(ROOT, a.localPath) : '');
+          if (!localFile) throw new Error(`找不到资产本地路径：${a.name}（重跑 --only preflight 重建状态）`);
           const res = await withRetry(
-            () => client.uploadAsset(opts.repo, state.releaseId, a.name, path.isAbsolute(a.localPath) ? a.localPath : path.join(ROOT, a.localPath)),
+            () => client.uploadAsset(opts.repo, state.releaseId, a.name, localFile),
             { retries: 3, onRetry: (n, e) => console.log(`    第 ${n} 次重试：${e.message.slice(0, 120)}`) }
           );
           a.assetId = res.json?.id ?? null;

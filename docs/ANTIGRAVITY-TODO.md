@@ -21,12 +21,9 @@
 | B3 | 额度低于阈值时面板告警 | ✅ 已完成 | 自检多一条 `antigravity-quota`（39 项测试） |
 | B1 | 面板显示 Antigravity 额度 | ✅ 代码完成（待面板重启） | 「后端」卡片多一个「查询额度」按钮，显示周窗口 / 5 小时窗口剩余与重置时间 |
 | B2 | 额度查询接口 `/panel/api/antigravity/quota` | ✅ 代码完成 | 返回 `/usage` 解析结果 + `evaluateQuota` 判定，缓存 5 分钟 |
-| B3 | 额度低于阈值时面板告警 | ⬜ 待做 | 自检卡片多一条 `antigravity-quota` |
-| C1 | location 失败的重试与提示 | ⬜ 待做 | 连续 3 次 `acp_location` 时日志提示「换节点」，不刷屏 |
-| C2 | 降级到期自动恢复 | ⬜ 待做 | 30 分钟后下一次唤醒自动切回 ACP |
 | C3 | 日志里 `DSH 事件流` 残留确认 | ✅ 已查清并修 | 真相：`backendLabel()` 在模块级，读不到 `main()` 里的局部 `cfg`，`try/catch` 一直返回 `'DSH'`——功能正常，只是每处日志都写错后端名。已改成读模块级 `CFG_BACKEND` 缓存 |
-| D1 | 提交 | ✅ 已完成 | commit `ecfa2e5`，30 文件；工作区剩余 0 处变更 |
-| D2 | 版本号与发版 | ⏸ 只差版本号 | 见下方「D2 发版手册」；Inno Setup 6 已装（用户级），链路齐全 |
+| D1 | 提交 | ✅ 已完成 | `deacfc7`（30 文件）→ `b0ba7dd`（bump 1.3.0）→ `6f0aaba`（release upload 修复）；工作区 0 处变更 |
+| D2 | 版本号与发版 | ✅ 1.3.0 已发布 | https://github.com/NisssOwO/qq-robot-talking-FA/releases/tag/v1.3.0 · setup.exe 27.2 MB / zip 42 MB，远端 SHA256 校验一致 |
 
 ## A6 真机一轮完整对话
 
@@ -96,3 +93,19 @@ DSH 已就绪（模式: reserved2）
 5. 只发 zip 时：`node scripts/release.mjs --allow-dirty --assets "QQ聊天机器人-<版本>.zip"`
 
 **为什么不能直接跑**：版本号没定；且 `build-installer` 会重建 `dist\release` 与安装包，属于发版级动作，得你说发才发。
+
+### 发版记录（2026-11-28，v1.3.0）
+
+发布地址：https://github.com/NisssOwO/qq-robot-talking-FA/releases/tag/v1.3.0
+
+- 版本号：`package.json` 与 `dist\qq-bot\VERSION` 同步改成 `1.3.0`
+- 安装包：`node scripts/build-installer.mjs`（不带 `--keep`，因为已有 `dist\release` 是 11/1 的旧内容），ISCC 编译 35 秒，产物 27.2 MB
+- 绿色包：用 `[System.IO.Compression.ZipFile]::CreateFromDirectory(src, dst, Optimal, $false)` 打 `dist\release`，4380 条目 42.0 MB（1.2.0 那次是 4404 条目 44,037,755 字节）
+- 资产 SHA256：`qq-robot-talking-FA-1.3.0-setup.exe` c342e79fe2c9…、`qq-robot-talking-FA-v1.3.0.zip` c445048a7b10…，verify 阶段下载回来逐个比对一致
+
+**踩到的两个坑**
+
+1. **git 全局代理是失效的 7897**：`http.proxy` / `https.proxy` 都指向 `127.0.0.1:7897`，而本机 Clash Mi 实际在 `7890`，`git push origin v1.3.0` 直接 `Failed to connect to 127.0.0.1 port 7897`。用 `git -c http.proxy=http://127.0.0.1:7890` 推成功。已把本仓库 proxy 改到 7890。
+2. **`release.mjs` 的 upload 阶段有个真 bug**：`state.assets` 落盘时只存了 `kind/name/size/sha256`，没存 `localPath`，upload 里 `path.isAbsolute(a.localPath)` 直接 `TypeError: The "path" argument must be of type string. Received undefined`。dry-run 发现不了，因为 dry-run 在打印后就 `continue` 了。已修：preflight 时把 `localPath`（相对 ROOT）写进 state，upload 时优先用 `spec.localPath`、退到 state 里的相对路径，都没有就明确报错。`test-release.mjs` 仍 49 项全绿。
+
+**未做**：安装包没有签名。`installer\sign.ps1` 调 `Get-ChildItem -CodeSigningCert`，本机 PowerShell 的 Certificate provider 没有这个参数，`build-installer` 报「签名失败（1）」后继续——不影响发布，只是别人装会看到「未知发布者」。
