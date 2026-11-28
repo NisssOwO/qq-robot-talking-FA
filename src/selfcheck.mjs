@@ -157,8 +157,26 @@ export function buildChecks(ctx = {}) {
       '删掉 state/bridge.lock 再启动；启动日志会说明它判定成了过期锁还是活锁。'));
   }
 
-  // 6) 模型配置。密钥为空是硬阻塞，模型名/地址为空是软问题（多半会走默认值）。
-  if (!cfg.hasKey) {
+  // 6) 模型配置。直连模式下密钥为空是硬阻塞；Antigravity 模式下重点查 agy.exe，直连 Key 降为降级备用提醒。
+  const backend = String(cfg.backend || 'standalone');
+  if (backend === 'antigravity') {
+    if (cfg.agExeFound === false) {
+      checks.push(check('antigravity-exe', 'Antigravity 程序', 'fail', `找不到 agy.exe（${cfg.agExe || '默认路径'}）`,
+        'Antigravity 后端靠本机 agy 进程与 Google 订阅通信，找不到可执行文件时机器人无法回复。',
+        '先安装 Antigravity CLI，或在「模型与密钥 → 后端」里填正确的 agy.exe 路径。'));
+    } else if (cfg.agExeFound === true) {
+      checks.push(check('antigravity-exe', 'Antigravity 程序', 'ok', `${cfg.agModel || 'gemini-3.8-flash-medium'}`,
+        'Antigravity 后端靠本机 agy 进程运行。'));
+    }
+    if (!cfg.hasKey) {
+      checks.push(check('llm-key', '降级备用密钥', 'warn', '未填直连 API Key',
+        'Antigravity 订阅额度见底或地区受限时会尝试自动降级到直连模型 API；没配备用 Key 时降级会失败。',
+        '建议在「模型与密钥 → 语言模型」保留一个直连 API Key 作为兜底。'));
+    } else {
+      checks.push(check('llm-key', '降级备用密钥', 'ok', `备用：${cfg.model || '已配置'}`,
+        'Antigravity 额度不足时自动降级到这里的直连模型。'));
+    }
+  } else if (!cfg.hasKey) {
     checks.push(check('llm-key', '模型密钥', 'fail', '没有填 API Key',
       '没有密钥就不会产生任何回复，消息进来也只是被标记已读。',
       '在「设置」里填语言模型的 API Key。'));

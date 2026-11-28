@@ -4007,11 +4007,16 @@ async function main() {
             });
           }
           conversations.sort((a, b) => (b.lastIncomingAt || 0) - (a.lastIncomingAt || 0));
+          let antigravity = null;
+          if (typeof api.quotaStatus === 'function') {
+            try { antigravity = await api.quotaStatus(); } catch {}
+          }
           sendJson({
             ok: true,
             mode: currentMode,
             paused: !!socialV2.paused,
             dshReady,
+            antigravity,
             quiet: {
               state: quiet.state,
               reason: quiet.reason,

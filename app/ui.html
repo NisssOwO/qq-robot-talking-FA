@@ -927,6 +927,7 @@ modelView.innerHTML = head('MODEL / KEYS', '模型与密钥', '机器人要调�
 <div class="grid">
   <div class="card">
     <div class="card-head"><h2 class="card-title">语言模型</h2></div>
+    <div class="note" id="llm-ag-fallback-note" hidden style="margin:0 0 12px"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h.01"/></svg><span>当前主后端为 <b>Antigravity 订阅</b>，主对话不走这里的接口和思考程度；此处的地址与 Key 仅作为 <b>额度不足时的自动降级备用</b>。</span></div>
     <div class="formgrid">
       <div class="field"><label>接口地址</label><input id="baseUrl" placeholder="https://api.deepseek.com/v1"></div>
       <div class="field"><label>模型名</label><input id="model" placeholder="deepseek-chat" autocomplete="off" spellcheck="false"></div>
@@ -973,24 +974,54 @@ modelView.innerHTML = head('MODEL / KEYS', '模型与密钥', '机器人要调�
     </label>
     <label class="choice">
       <input type="radio" name="backend" id="backendAntigravity" value="antigravity">
-      <span class="choice-txt"><b>Antigravity 订阅</b>走本机 agy 用 Google AI 额度，不花 API 钱（模型在 config.json 的 antigravity 段）</span>
+      <span class="choice-txt"><b>Antigravity 订阅</b>走本机 agy 用 Google AI 订阅额度，不花 API 钱</span>
     </label>
-    <!-- [qqbot-patch:p11-antigravity-quota] begin -->
-    <div class="field">
-      <div class="field-actions">
-        <button id="btn-ag-quota" class="btn mini">查询额度</button>
-        <span class="hint" id="ag-quota-line">Antigravity：点一下查周窗口与 5 小时窗口剩余</span>
+    <div id="ag-panel" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border)">
+      <div class="formgrid">
+        <div class="field"><label>Antigravity 模型</label><input id="agModel" placeholder="gemini-3.8-flash-medium" autocomplete="off" spellcheck="false"></div>
+        <div class="field"><label>代理地址</label><input id="agProxy" placeholder="http://127.0.0.1:7890" autocomplete="off" spellcheck="false"></div>
       </div>
+      <div class="field">
+        <div id="ag-model-chips" class="chips">
+          <button type="button" class="chip-filter" data-ag-model="gemini-3.8-flash-medium">gemini-3.8-flash-medium</button>
+          <button type="button" class="chip-filter" data-ag-model="gemini-3.8-flash-high">gemini-3.8-flash-high</button>
+          <button type="button" class="chip-filter" data-ag-model="gemini-4-neon-high">gemini-4-neon-high</button>
+        </div>
+        <div class="hint">常用推荐 <code>gemini-3.8-flash-medium</code>；代理留空表示直连不走代理。</div>
+      </div>
+      <div class="field">
+        <label>agy.exe 路径 <span class="hint" id="ag-exe-state" style="display:inline"></span></label>
+        <input id="agExe" placeholder="留空走本机默认路径（%LOCALAPPDATA%\\agy\\bin\\agy.exe）" autocomplete="off" spellcheck="false">
+      </div>
+      <!-- [qqbot-patch:p11-antigravity-quota] begin -->
+      <div class="field">
+        <div class="field-actions">
+          <button id="btn-ag-quota" type="button" class="btn mini">查询额度</button>
+          <button id="btn-copy-ag-login" type="button" class="btn mini">复制登录命令</button>
+          <span class="hint" id="ag-quota-line">Antigravity：点一下查周窗口与 5 小时窗口剩余（兼登录验收）</span>
+        </div>
+        <div class="hint" id="ag-quota-hint" style="margin-top:4px"></div>
+      </div>
+      <!-- [qqbot-patch:p11-antigravity-quota] end -->
+      <details id="ag-guide" style="margin-top:8px">
+        <summary style="cursor:pointer;font-size:12px;color:var(--muted);user-select:none">登录后怎么用？（3 步上手指引）</summary>
+        <ol class="steps" style="margin:8px 0 0;font-size:12px;line-height:1.7">
+          <li>首次使用先在终端运行 <code>agy acp --login</code> 登录 Google AI 订阅账号（需能连 Google 的代理）。</li>
+          <li>确认上方代理地址无误后点 <b>「查询额度」</b>，能刷出周 / 5 小时剩余百分比即说明登录态与节点已打通。</li>
+          <li>点页面底部 <b>「保存并重启机器人」</b> 生效；之后直接在 QQ 聊天即可，不需要手动打开 Antigravity 窗口。</li>
+        </ol>
+      </details>
     </div>
-    <!-- [qqbot-patch:p11-antigravity-quota] end -->
-    <div class="field">
-      <label>DSH 地址</label>
-      <input id="dshBaseUrl" placeholder="http://127.0.0.1:3080">
-    </div>
-    <div class="field">
-      <div class="field-actions">
-        <button id="btn-fetch-dsh" class="btn mini">检测 DSH 端口</button>
-        <span class="hint" id="dsh-hint">DSH 每次启动会换端口，点一下自动找</span>
+    <div id="dsh-panel" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border)">
+      <div class="field">
+        <label>DSH 地址</label>
+        <input id="dshBaseUrl" placeholder="http://127.0.0.1:3080">
+      </div>
+      <div class="field">
+        <div class="field-actions">
+          <button id="btn-fetch-dsh" type="button" class="btn mini">检测 DSH 端口</button>
+          <span class="hint" id="dsh-hint">DSH 每次启动会换端口，点一下自动找</span>
+        </div>
       </div>
     </div>
   </div>
@@ -1036,23 +1067,29 @@ modelView.innerHTML = head('MODEL / KEYS', '模型与密钥', '机器人要调�
     </div>
   </div>
 
-  <div class="card span2">
-    <div class="card-head"><h2 class="card-title">网关接入</h2></div>
-    <div class="formgrid">
-      <div class="field"><label>WebSocket 地址</label><input id="wsUrl" placeholder="ws://127.0.0.1:38001"></div>
-      <div class="field"><label>HTTP 地址</label><input id="httpUrl" placeholder="http://127.0.0.1:38000"></div>
+  <details class="card span2" id="gw-adv-card">
+    <summary class="card-head" style="cursor:pointer;list-style:none;user-select:none">
+      <h2 class="card-title">高级：网关接入</h2>
+      <span class="hint" style="margin-left:10px">默认连本机自带网关，一般不用改（点击展开）</span>
+    </summary>
+    <div style="padding-top:12px">
+      <div class="formgrid">
+        <div class="field"><label>WebSocket 地址</label><input id="wsUrl" placeholder="ws://127.0.0.1:38001"></div>
+        <div class="field"><label>HTTP 地址</label><input id="httpUrl" placeholder="http://127.0.0.1:38000"></div>
+      </div>
+      <div class="field">
+        <label>接入令牌 <span class="hint" id="gw-mask" style="display:inline"></span></label>
+        <input id="accessToken" type="password" placeholder="留空表示不修改" autocomplete="off">
+        <div class="hint">默认连本机自带网关，一般不用改。</div>
+      </div>
     </div>
-    <div class="field">
-      <label>接入令牌 <span class="hint" id="gw-mask" style="display:inline"></span></label>
-      <input id="accessToken" type="password" placeholder="留空表示不修改" autocomplete="off">
-      <div class="hint">默认连本机自带网关，一般不用改。</div>
-    </div>
-  </div>
+  </details>
 
   <div class="card span2">
     <div class="field-actions">
       <button class="primary" id="btn-save">保存配置</button>
-      <span class="hint">保存后重启机器人生效。</span>
+      <button class="btn" id="btn-save-restart">保存并重启机器人</button>
+      <span class="hint" id="toast3">保存后重启机器人生效。</span>
     </div>
   </div>
 </div>`;
@@ -1462,6 +1499,10 @@ async function loadStart() {
   try {
     const [s, g] = await Promise.all([api('status'), api('gateway')]);
     const keyOk = Boolean(s.config?.hasKey);
+    const backend = s.config?.backend || 'standalone';
+    const agFound = Boolean(s.config?.antigravity?.exeFound);
+    const dshReady = Boolean(s.config?.dsh?.baseUrl);
+    const brainOk = backend === 'antigravity' ? agFound : (backend === 'dsh' ? dshReady : keyOk);
     const scopes = [...(s.config?.groups || []), ...(s.config?.private || [])];
     const gwOk = Boolean(g.onebot?.ws);
     const gwInstalled = Boolean(s.gateway?.installed);
@@ -1477,10 +1518,18 @@ async function loadStart() {
         ? '<button class="btn mini" id="s-qq-again">重新检测</button>'
         : '<button class="btn mini primary" id="s-qq-dl">去下载 QQ</button><button class="btn mini" id="s-qq-again">装好了，重新检测</button>'));
 
-    rows.push(startRow(2, '填模型密钥',
-      '语言模型是它说话的大脑。至少要有一个 API Key；接口地址和模型名默认已经填好，用的是 DeepSeek。',
-      keyOk,
-      '<button class="btn mini' + (keyOk ? '' : ' primary') + '" id="s-key">' + (keyOk ? '去修改' : '去填写') + '</button>'));
+    const brainTitle = backend === 'antigravity' ? '配好 Antigravity 订阅' : (backend === 'dsh' ? '连上 DeepSeek Harness' : '填模型密钥');
+    const brainDesc = backend === 'antigravity'
+      ? (agFound
+        ? '已找到本机 agy.exe（模型：' + (s.config?.antigravity?.model || 'gemini-3.8-flash-medium') + '）。如首次使用，记得在终端执行一次 agy acp --login 并在「模型与密钥」点「查询额度」验收。'
+        : '当前后端选了 Antigravity，但没找到 agy.exe。请先安装 Antigravity CLI 或去「模型与密钥」指定路径。')
+      : (backend === 'dsh'
+        ? (dshReady ? '已填 DSH 地址：' + s.config.dsh.baseUrl : '当前后端选了 DSH，请去「模型与密钥」检测并保存 DSH 端口。')
+        : '语言模型是它说话的大脑。可填直连 API Key（默认 DeepSeek），也可以切到 Antigravity 订阅走本机 agy。');
+    rows.push(startRow(2, brainTitle,
+      brainDesc,
+      brainOk,
+      '<button class="btn mini' + (brainOk ? '' : ' primary') + '" id="s-key">' + (brainOk ? '去修改' : '去填写') + '</button>'));
 
     let gwDesc;
     let gwActions;
@@ -1507,7 +1556,7 @@ async function loadStart() {
 
     const hint = $('start-hint');
     if (hint) {
-      const left = [!qqOk, !keyOk, !scopes.length].filter(Boolean).length;
+      const left = [!qqOk, !brainOk, !scopes.length].filter(Boolean).length;
       hint.textContent = left
         ? '还差 ' + left + ' 处没配完（第 4 步随时可做）'
         : (gwOk ? '都配好了。去群里 @它 说句话试试' : '都配好了，就差把网关和机器人拉起来');
@@ -2944,7 +2993,8 @@ function go(id) {
   if (id === 'start') void loadStart();
     if (id === 'personalize') void loadPersonalize();
     if (id === 'allow') void loadScope();
-    if (id === 'usage') void loadUsage();
+    if (id === 'usage') { void loadUsage(); if ($('backendAntigravity')?.checked) void loadAgQuota(false, true); }
+    if (id === 'model') { syncBackendPanels(); if ($('backendAntigravity')?.checked) void loadAgQuota(false, true); }
     return;
   }
   showConsolePage(id);
@@ -3217,14 +3267,30 @@ async function refreshStatus() {
       maskFill('webSearchApiKey', web.hasKey);
       maskFill('accessToken', gate.hasToken);
       maskFill('consoleToken', s.config.hasConsoleToken);
-      // 后端：standalone（直连模型）/ dsh（连 DeepSeek Harness）
+      // 后端：standalone（直连模型）/ dsh（连 DeepSeek Harness）/ antigravity（订阅）
       const dshCfg = s.config.dsh || {};
+      const agCfg = s.config.antigravity || {};
       const onDsh = s.config.backend === 'dsh';
-  const onAg = s.config.backend === 'antigravity';
-      $('backendDsh').checked = onDsh;
-  $('backendAntigravity').checked = onAg;
-      $('backendStandalone').checked = !onDsh && !onAg;
+      const onAg = s.config.backend === 'antigravity';
+      lastSavedBackend = s.config.backend || 'standalone';
+      if (!$('backendDsh').dataset.dirty) {
+        $('backendDsh').checked = onDsh;
+        $('backendAntigravity').checked = onAg;
+        $('backendStandalone').checked = !onDsh && !onAg;
+      }
       if (!$('dshBaseUrl').value) $('dshBaseUrl').value = dshCfg.baseUrl || '';
+      if ($('agModel') && !$('agModel').value && document.activeElement !== $('agModel')) $('agModel').value = agCfg.model || 'gemini-3.8-flash-medium';
+      if ($('agProxy') && !$('agProxy').dataset.dirty && document.activeElement !== $('agProxy')) $('agProxy').value = agCfg.proxy ?? '';
+      if ($('agExe') && !$('agExe').value && document.activeElement !== $('agExe')) $('agExe').value = agCfg.exe || '';
+      if ($('ag-exe-state')) {
+        $('ag-exe-state').textContent = agCfg.exeFound ? '（已找到本机 agy）' : '（未找到，请检查路径）';
+      }
+      syncBackendPanels();
+      if ($('usage-ag-card')) $('usage-ag-card').hidden = !onAg;
+      if (onAg && !agQuotaLoadedOnce) {
+        agQuotaLoadedOnce = true;
+        void loadAgQuota(false, true);
+      }
       $('dsh-hint').textContent = onDsh
         ? (dshCfg.baseUrl ? '当前配置：' + dshCfg.baseUrl : '还没填地址，点「检测 DSH 端口」')
         : 'DSH 每次启动会换端口，点一下自动找';
@@ -3337,7 +3403,10 @@ async function loadLive() {
   try { d = await api('live'); } catch { d = { ok: false }; }
   const v = liveVerdict(d);
   $('live-state').textContent = v.text;
-  $('live-sub').textContent = v.sub;
+  const agDeg = d?.antigravity?.degraded;
+  $('live-sub').textContent = agDeg
+    ? (v.sub + ' · Antigravity 已降级至备用后端（' + (d.antigravity.reason || '额度不足') + '）')
+    : v.sub;
   $('live-led').className = 'led ' + v.cls;
   const conv = (d && d.ok !== false && (d.conversations || [])[0]) || null;
   const facts = [
@@ -3450,10 +3519,25 @@ function unmaskKey(v) {
 }
 
 // 两个自建页共用同一份表单：保存时总是提交全部字段，避免只改一部分把别的键清掉。
-async function saveAll(btnId, toastId) {
+let lastSavedBackend = '';
+let agQuotaLoadedOnce = false;
+function syncBackendPanels() {
+  const onAg = Boolean($('backendAntigravity')?.checked);
+  const onDsh = Boolean($('backendDsh')?.checked);
+  if ($('ag-panel')) $('ag-panel').hidden = !onAg;
+  if ($('dsh-panel')) $('dsh-panel').hidden = !onDsh;
+  if ($('llm-ag-fallback-note')) $('llm-ag-fallback-note').hidden = !onAg;
+}
+
+async function saveAll(btnId, toastId, opts = {}) {
   const btn = $(btnId);
+  const inline = $(toastId);
   btn.disabled = true;
+  if ($('btn-save')) $('btn-save').disabled = true;
+  if ($('btn-save-restart')) $('btn-save-restart').disabled = true;
   try {
+    const nextBackend = $('backendAntigravity').checked ? 'antigravity' : ($('backendDsh').checked ? 'dsh' : 'standalone');
+    const backendChanged = Boolean(lastSavedBackend && nextBackend !== lastSavedBackend);
     await api('config', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -3468,14 +3552,42 @@ async function saveAll(btnId, toastId) {
         wsUrl: $('wsUrl').value, httpUrl: $('httpUrl').value, accessToken: unmaskKey($('accessToken').value),
         // 对话范围（群/好友/停用/备注/管理员/端口）只在「对话范围」页保存，
         // 这里不提交——否则没进过那页时 scopeState 是空的，会把白名单清空。
-        backend: $('backendAntigravity').checked ? 'antigravity' : ($('backendDsh').checked ? 'dsh' : 'standalone'),
+        backend: nextBackend,
+        antigravity: {
+          model: $('agModel')?.value ?? 'gemini-3.8-flash-medium',
+          proxy: $('agProxy')?.value ?? '',
+          exe: $('agExe')?.value ?? ''
+        },
         dshBaseUrl: $('dshBaseUrl').value
       })
     });
-    for (const id of ['apiKey', 'ttsApiKey', 'webSearchApiKey', 'accessToken', 'consoleToken']) $(id).value = '';
-    toast(toastId, '已保存');
-  } catch (e) { toast(toastId, e.message, true); }
-  finally { btn.disabled = false; }
+    if ($('backendDsh')) delete $('backendDsh').dataset.dirty;
+    if ($('agProxy')) delete $('agProxy').dataset.dirty;
+    for (const id of ['apiKey', 'ttsApiKey', 'webSearchApiKey', 'accessToken', 'consoleToken']) {
+      if ($(id)) $(id).value = '';
+    }
+    if (opts.andRestart) {
+      if (inline) inline.textContent = '配置已保存，正在重启机器人…';
+      toast(toastId, '已保存，正在重启机器人…');
+      await api('bot/stop', { method: 'POST' });
+      await new Promise((r) => setTimeout(r, 2000));
+      await api('bot/start', { method: 'POST' });
+      if (inline) inline.textContent = '已保存并重启机器人。';
+      toast(toastId, '已保存并重启机器人');
+    } else {
+      const msg = backendChanged ? '已保存（已切换后端，请重启机器人生效）' : '已保存';
+      if (inline) inline.textContent = msg + '。';
+      toast(toastId, msg);
+    }
+    void refreshStatus();
+  } catch (e) {
+    if (inline) inline.textContent = '保存失败：' + e.message;
+    toast(toastId, e.message, true);
+  } finally {
+    btn.disabled = false;
+    if ($('btn-save')) $('btn-save').disabled = false;
+    if ($('btn-save-restart')) $('btn-save-restart').disabled = false;
+  }
 }
 // ── 对话范围（列表式） ───────────────────────────────────
 // 启用/停用是两摞名单：启用的放 allow.groups / allow.private（bridge 只读这两个），
@@ -3797,6 +3909,20 @@ const usageView = document.createElement('section');
 usageView.className = 'view pad';
 usageView.dataset.view = 'usage';
 usageView.innerHTML = head('TOKENS', '令牌用量', '只记 token 和缓存命中，不折算成钱——中转价一变钱就算不准，token 数是实的。') + `
+<div class="card" id="usage-ag-card" hidden>
+  <div class="card-head"><div class="card-title">Antigravity 订阅额度</div><div class="spacer"></div>
+    <span class="hint" id="usage-ag-at" style="margin-right:8px">尚未查询</span>
+    <button class="btn mini" id="usage-ag-refresh">刷新额度</button></div>
+  <div class="stats" style="grid-template-columns:repeat(4,minmax(0,1fr))">
+    <div class="stat"><div class="stat-label">5 小时窗口剩余</div><div class="stat-value" id="usage-ag-5h">—</div>
+      <div style="font-size:11px;color:var(--muted);margin-top:2px" id="usage-ag-5h-reset">—</div></div>
+    <div class="stat"><div class="stat-label">周窗口剩余</div><div class="stat-value" id="usage-ag-wk">—</div>
+      <div style="font-size:11px;color:var(--muted);margin-top:2px" id="usage-ag-wk-reset">—</div></div>
+    <div class="stat"><div class="stat-label">Credits</div><div class="stat-value" id="usage-ag-cr">—</div></div>
+    <div class="stat"><div class="stat-label">运行状态</div><div class="stat-value" style="font-size:15px" id="usage-ag-state">—</div></div>
+  </div>
+  <div class="hint" id="usage-ag-hint" style="padding:0 18px 14px"></div>
+</div>
 <div class="card">
   <div class="card-head"><div class="card-title">累计用量</div><div class="spacer"></div>
     <span class="count" id="tk-since">—</span>
@@ -4109,40 +4235,101 @@ $('btn-fetch-models').onclick = async () => {
 
 // 「检测 DSH 端口」：DSH 桌面端每次启动换随机端口，面板现场扫一遍再填进来。
 // [qqbot-patch:p11-antigravity-quota] begin
-if ($('btn-ag-quota')) {
-  const fmtPct = (v) => (v === null || v === undefined ? '—' : `${Math.round(v)}%`);
-  const fmtAt = (iso) => {
-    if (!iso) return '';
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return '';
-    const p = (n) => String(n).padStart(2, '0');
-    return `（${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())} 重置）`;
-  };
-  $('btn-ag-quota').onclick = async () => {
-    const btn = $('btn-ag-quota');
-    const line = $('ag-quota-line');
-    btn.disabled = true;
-    line.textContent = '查询中…（要跑 /usage + /credits，约 6 秒）';
-    try {
-      const r = await fetch('/panel/api/antigravity/quota?force=1');
-      const d = await r.json();
-      if (!d.ok) { line.textContent = `查询失败：${d.error || '未知'}`; return; }
-      // d.gemini.weekly 是对象（带 remaining / resetsAt），纯数字在 d.verdict 里。
-      // 老写法把这个对象直接喂给 Math.round，界面上就是「周 NaN%」。
-      const v = d.verdict || {};
-      const parts = [
-        `周 ${fmtPct(v.weekly)}${fmtAt(v.resetWeekly)}`,
-        `5 小时 ${fmtPct(v.fiveHour)}${fmtAt(v.resetFiveHour)}`,
-      ];
-      if (typeof v.credits === 'number') parts.push(`credits ${v.credits}`);
-      line.textContent = parts.join(' · ');
-      line.dataset.level = v.level || '';
-      line.title = v.reason || '';
-    } catch (e) {
-      line.textContent = `查询失败：${e?.message ?? e}`;
-    } finally {
-      btn.disabled = false;
+const agFmtPct = (v) => (v === null || v === undefined ? '—' : `${Math.round(v)}%`);
+const agFmtAt = (iso) => {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const p = (n) => String(n).padStart(2, '0');
+  return `（${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())} 重置）`;
+};
+function renderAgQuota(d) {
+  const line = $('ag-quota-line');
+  const hint = $('ag-quota-hint');
+  if (!d) return;
+  if (!d.ok) {
+    if (line) line.textContent = `查询失败：${d.error || '未知'}`;
+    if (hint) hint.textContent = d.hint || '';
+    if ($('usage-ag-hint')) $('usage-ag-hint').textContent = (d.error || '查询失败') + (d.hint ? ' · ' + d.hint : '');
+    return;
+  }
+  if (d.empty) {
+    if (d.degrade?.degraded && line) line.textContent = `当前处于降级：${d.degrade.reason || '额度不足'}`;
+    if ($('usage-ag-state')) $('usage-ag-state').textContent = d.degrade?.degraded ? '已降级' : '未查询';
+    return;
+  }
+  // d.gemini.weekly 是对象（带 remaining / resetsAt），纯数字在 d.verdict 里。
+  // 老写法把这个对象直接喂给 Math.round，界面上就是「周 NaN%」。
+  const v = d.verdict || {};
+  const parts = [
+    `周 ${agFmtPct(v.weekly)}${agFmtAt(v.resetWeekly)}`,
+    `5 小时 ${agFmtPct(v.fiveHour)}${agFmtAt(v.resetFiveHour)}`,
+  ];
+  if (typeof v.credits === 'number') parts.push(`credits ${v.credits}`);
+  if (d.degrade?.degraded) parts.push(`已降级（${d.degrade.reason || '额度不足'}）`);
+  if (line) {
+    line.textContent = parts.join(' · ') + (d.cached ? '（缓存）' : '');
+    line.dataset.level = v.level || '';
+    line.title = v.reason || '';
+  }
+  if (hint) hint.textContent = d.degrade?.degraded ? `降级中：${d.degrade.reason || '额度不足'}` : (v.reason || '登录态与代理节点正常。');
+  if ($('usage-ag-5h')) $('usage-ag-5h').textContent = agFmtPct(v.fiveHour);
+  if ($('usage-ag-5h-reset')) $('usage-ag-5h-reset').textContent = agFmtAt(v.resetFiveHour) || '—';
+  if ($('usage-ag-wk')) $('usage-ag-wk').textContent = agFmtPct(v.weekly);
+  if ($('usage-ag-wk-reset')) $('usage-ag-wk-reset').textContent = agFmtAt(v.resetWeekly) || '—';
+  if ($('usage-ag-cr')) $('usage-ag-cr').textContent = typeof v.credits === 'number' ? String(v.credits) : '—';
+  if ($('usage-ag-state')) $('usage-ag-state').textContent = d.degrade?.degraded ? '已降级' : (v.level === 'ok' ? '正常' : (v.level || '—'));
+  if ($('usage-ag-at') && d.at) $('usage-ag-at').textContent = '更新于 ' + fmtAgo(d.at);
+  if ($('usage-ag-hint')) $('usage-ag-hint').textContent = d.degrade?.degraded ? `当前已降级至备用后端：${d.degrade.reason || '额度不足'}` : (v.reason || '');
+}
+async function loadAgQuota(force = false, cacheOnly = false) {
+  const btn = $('btn-ag-quota');
+  const ubtn = $('usage-ag-refresh');
+  const line = $('ag-quota-line');
+  if (!cacheOnly) {
+    if (btn) btn.disabled = true;
+    if (ubtn) ubtn.disabled = true;
+    if (line) line.textContent = '查询中…（要跑 /usage + /credits，约 6 秒）';
+  }
+  try {
+    const qs = cacheOnly ? '?cacheOnly=1' : (force ? '?force=1' : '');
+    const r = await fetch('/panel/api/antigravity/quota' + qs);
+    const d = await r.json();
+    renderAgQuota(d);
+  } catch (e) {
+    if (!cacheOnly) renderAgQuota({ ok: false, error: e?.message ?? String(e) });
+  } finally {
+    if (!cacheOnly) {
+      if (btn) btn.disabled = false;
+      if (ubtn) ubtn.disabled = false;
     }
+  }
+}
+if ($('btn-ag-quota')) $('btn-ag-quota').onclick = () => void loadAgQuota(true, false);
+if ($('usage-ag-refresh')) $('usage-ag-refresh').onclick = () => void loadAgQuota(true, false);
+if ($('btn-copy-ag-login')) {
+  $('btn-copy-ag-login').onclick = async () => {
+    const cmd = 'agy acp --login';
+    try {
+      await navigator.clipboard.writeText(cmd);
+      toast('toast3', '已复制：' + cmd);
+    } catch {
+      toast('toast3', '请手动在终端执行：' + cmd);
+    }
+  };
+}
+if ($('ag-model-chips')) {
+  $('ag-model-chips').onclick = (ev) => {
+    const b = ev.target.closest('[data-ag-model]');
+    if (!b || !$('agModel')) return;
+    $('agModel').value = b.dataset.agModel;
+  };
+}
+if ($('agProxy')) $('agProxy').oninput = () => { $('agProxy').dataset.dirty = '1'; };
+for (const id of ['backendStandalone', 'backendDsh', 'backendAntigravity']) {
+  if ($(id)) $(id).onchange = () => {
+    if ($('backendDsh')) $('backendDsh').dataset.dirty = '1';
+    syncBackendPanels();
   };
 }
 // [qqbot-patch:p11-antigravity-quota] end
@@ -4164,6 +4351,7 @@ $('btn-fetch-dsh').onclick = async () => {
 };
 
 $('btn-save').onclick = () => saveAll('btn-save', 'toast3');
+if ($('btn-save-restart')) $('btn-save-restart').onclick = () => saveAll('btn-save-restart', 'toast3', { andRestart: true });
 if ($('sc-g-save')) $('sc-g-save').onclick = () => void saveScope('sc-g-save', 'sc-g-toast');
 if ($('sc-p-save')) $('sc-p-save').onclick = () => void saveScope('sc-p-save', 'sc-p-toast');
 if ($('pa-save')) $('pa-save').onclick = () => void saveChatProactive();

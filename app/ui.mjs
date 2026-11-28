@@ -149,12 +149,48 @@ function runAgyOnce(exe, prompt, proxy, timeoutMs = 30000) {
   });
 }
 
-async function antigravityQuota({ force = false } = {}) {
-  if (!force && Date.now() - quotaCache.at < QUOTA_TTL_MS && quotaCache.value) return quotaCache.value;
+function resolveAgyExe(ag) {
+  return String(ag?.exe || '').trim() || path.join(process.env.LOCALAPPDATA || '', 'agy', 'bin', 'agy.exe');
+}
+
+function resolveAgyProxy(ag) {
+  return ag?.proxy === undefined ? 'http://127.0.0.1:7890' : String(ag.proxy).trim();
+}
+
+function readAgyDegrade() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(STATE_DIR, 'antigravity', 'degrade.json'), 'utf8'));
+    const until = Number(raw?.until) || 0;
+    if (until > Date.now()) return { degraded: true, until, reason: String(raw?.reason || '额度不足') };
+  } catch { /* 没有降级文件 */ }
+  return { degraded: false, until: 0, reason: '' };
+}
+
+function classifyAgyError(msg) {
+  const s = String(msg ?? '');
+  if (/没找到\s*agy|ENOENT/i.test(s)) {
+    return { code: 'missing_exe', hint: '请确认本机已安装 Antigravity CLI，或在下方填入正确的 agy.exe 路径。' };
+  }
+  if (/User location is not supported|FAILED_PRECONDITION/i.test(s)) {
+    return { code: 'location', hint: '当前代理出口地区不被支持，请将节点切到日本 / 新加坡 / 美国后重试。' };
+  }
+  if (/login|unauthenticated|sign[\s-]?in|credential|not logged|401|oauth/i.test(s)) {
+    return { code: 'not_logged_in', hint: '请先在终端运行 agy acp --login 完成 Google 账号登录，再点「查询额度」验收。' };
+  }
+  if (/超时|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|fetch failed|socket|proxy/i.test(s)) {
+    return { code: 'network', hint: '连不上 Google 接口，请检查本地代理是否已启动、端口是否与下方「代理地址」一致。' };
+  }
+  return { code: 'unknown', hint: '如刚安装或刚换代理，可先在终端运行 agy acp --login 或检查代理节点。' };
+}
+
+async function antigravityQuota({ force = false, cacheOnly = false } = {}) {
+  const fresh = Date.now() - quotaCache.at < QUOTA_TTL_MS && quotaCache.value;
+  if (!force && fresh) return { cached: true, ...quotaCache.value, degrade: readAgyDegrade() };
+  if (cacheOnly) return null;
   const cfg = readConfig();
   const ag = cfg?.antigravity ?? {};
-  const exe = ag.exe || path.join(process.env.LOCALAPPDATA || '', 'agy', 'bin', 'agy.exe');
-  const proxy = ag.proxy || 'http://127.0.0.1:7890';
+  const exe = resolveAgyExe(ag);
+  const proxy = resolveAgyProxy(ag);
   if (!fs.existsSync(exe)) throw new Error(`没找到 agy：${exe}`);
   const usageText = await runAgyOnce(exe, '/usage', proxy);
   const parsed = parseUsageOutput(usageText);
@@ -173,7 +209,7 @@ async function antigravityQuota({ force = false } = {}) {
     verdict: evaluateQuota({ parsed, credits, now: Date.now() })
   };
   quotaCache = { at: value.at, value };
-  return value;
+  return { cached: false, ...value, degrade: readAgyDegrade() };
 }
 // [qqbot-patch:p11-antigravity-quota] end
 
@@ -1402,24 +1438,39 @@ async function collectSelfCheck({ cfg, gateway, botAlive }) {
     bot: { running: !!botAlive, heartbeatAt },
     lock: lockFacts(!!botAlive),
     config: {
+      backend: cfg?.backend === 'antigravity' ? 'antigravity' : (cfg?.backend === 'dsh' ? 'dsh' : 'standalone'),
       hasKey: !!String(cfg?.llm?.apiKey ?? '').trim(),
       model: String(cfg?.llm?.model ?? ''),
-      baseUrl: String(cfg?.llm?.baseUrl ?? '')
+      baseUrl: String(cfg?.llm?.baseUrl ?? ''),
+      agExe: resolveAgyExe(cfg?.antigravity),
+      agExeFound: fs.existsSync(resolveAgyExe(cfg?.antigravity)),
+      agModel: String(cfg?.antigravity?.model ?? 'gemini-3.8-flash-medium')
     },
     fs: {
       stateWritable: probeWritable(STATE_DIR),
       auditWritable: probeWritable(path.join(STATE_DIR, 'audit-recovery'))
     },
     // [qqbot-patch:p11-antigravity-quota] begin
-    // 只有面板点过「查询额度」之后才有值；没查过就传 null，自检不拿它说事。
-    quota: quotaCache.value
-      ? {
-        level: quotaCache.value.verdict?.level ?? 'ok',
-        weekly: quotaCache.value.gemini?.weekly ?? null,
-        fiveHour: quotaCache.value.gemini?.fiveHour ?? null,
-        reason: quotaCache.value.verdict?.reason ?? ''
+    // 合并面板缓存的 /usage 结果与桥接落盘的 degrade.json：
+    // 即使没点过「查询额度」，只要当前处于降级状态也会在自检里告警。
+    quota: (() => {
+      const deg = readAgyDegrade();
+      if (quotaCache.value) {
+        const v = quotaCache.value.verdict || {};
+        return {
+          degraded: deg.degraded,
+          until: deg.until,
+          level: deg.degraded ? 'exhausted' : (v.level ?? 'ok'),
+          weekly: v.weekly ?? null,
+          fiveHour: v.fiveHour ?? null,
+          reason: deg.degraded ? deg.reason : (v.reason ?? '')
+        };
       }
-      : null,
+      if (deg.degraded) {
+        return { degraded: true, until: deg.until, level: 'exhausted', weekly: null, fiveHour: null, reason: deg.reason };
+      }
+      return null;
+    })(),
     // [qqbot-patch:p11-antigravity-quota] end
     excluded
   });
@@ -1537,11 +1588,14 @@ async function status() {
           // 后端是 standalone（直连模型 API，默认）还是 dsh（连 DeepSeek Harness）。
           // 选 dsh 时端口每次都会变，界面上要给"检测端口"的按钮。
           backend: cfg.backend === 'antigravity' ? 'antigravity' : (cfg.backend === 'dsh' ? 'dsh' : 'standalone'),
-    antigravity: {
-      model: String(cfg?.antigravity?.model ?? 'gemini-3.8-flash-medium'),
-      proxy: String(cfg?.antigravity?.proxy ?? ''),
-      exe: String(cfg?.antigravity?.exe ?? '')
-    },
+          antigravity: {
+            model: String(cfg?.antigravity?.model ?? 'gemini-3.8-flash-medium'),
+            proxy: resolveAgyProxy(cfg?.antigravity),
+            exe: String(cfg?.antigravity?.exe ?? ''),
+            resolvedExe: resolveAgyExe(cfg?.antigravity),
+            exeFound: fs.existsSync(resolveAgyExe(cfg?.antigravity)),
+            degrade: readAgyDegrade()
+          },
           dsh: {
             baseUrl: cfg.dsh?.baseUrl ?? '',
             hasToken: !!String(cfg.dsh?.authToken ?? '').trim()
@@ -1960,7 +2014,23 @@ function mergeConfig(base, input) {
   const dshToken = String(input.dshAuthToken ?? '').trim();
   if (dshToken) next.dsh.authToken = dshToken;
 
-  if (String(input.backend ?? '').trim()) next.backend = input.backend === 'dsh' ? 'dsh' : 'standalone';
+  const prevAg = next.antigravity && typeof next.antigravity === 'object' && !Array.isArray(next.antigravity)
+    ? next.antigravity
+    : {};
+  if (input.antigravity && typeof input.antigravity === 'object' && !Array.isArray(input.antigravity)) {
+    const agIn = input.antigravity;
+    next.antigravity = {
+      ...prevAg,
+      ...(agIn.model !== undefined ? { model: String(agIn.model).trim() || 'gemini-3.8-flash-medium' } : {}),
+      ...(agIn.proxy !== undefined ? { proxy: String(agIn.proxy).trim() } : {}),
+      ...(agIn.exe !== undefined ? { exe: String(agIn.exe).trim() } : {})
+    };
+  }
+
+  const backendIn = String(input.backend ?? '').trim();
+  if (backendIn) {
+    next.backend = backendIn === 'antigravity' ? 'antigravity' : (backendIn === 'dsh' ? 'dsh' : 'standalone');
+  }
   return next;
 }
 
@@ -2094,10 +2164,14 @@ const server = http.createServer(async (req, res) => {
       // 不能塞进每 2.5 秒轮询的 /status。
       if (req.method === 'GET' && sub === 'antigravity/quota') {
         try {
-          const value = await antigravityQuota({ force: url.searchParams.get('force') === '1' });
+          const cacheOnly = url.searchParams.get('cacheOnly') === '1';
+          const value = await antigravityQuota({ force: url.searchParams.get('force') === '1', cacheOnly });
+          if (!value) return json(res, 200, { ok: true, empty: true, cached: false, degrade: readAgyDegrade() });
           return json(res, 200, { ok: true, ...value });
         } catch (error) {
-          return json(res, 200, { ok: false, error: String(error?.message ?? error) });
+          const msg = String(error?.message ?? error);
+          const diag = classifyAgyError(msg);
+          return json(res, 200, { ok: false, error: msg, code: diag.code, hint: diag.hint });
         }
       }
       // [qqbot-patch:p11-antigravity-quota] end

@@ -37,7 +37,8 @@ function healthy(over = {}) {
     lock: { present: true, verdict: { stale: false, note: 'PID 与出生时间都对得上' }, desc: 'PID 4242', ...(over.lock || {}) },
     config: { hasKey: true, model: 'deepseek-chat', baseUrl: 'https://api.example.com', ...(over.config || {}) },
     fs: { stateWritable: true, auditWritable: true, ...(over.fs || {}) },
-    excluded: over.excluded ?? []
+    excluded: over.excluded ?? [],
+    ...(over.quota ? { quota: over.quota } : {})
   };
 }
 
@@ -321,6 +322,45 @@ it('额度低时多一条「Antigravity 额度」告警', () => {
 it('没查过额度就不加这一项（不拿网络问题当额度问题）', () => {
   const r = buildChecks({ now: 1_700_000_000_000 });
   assert.equal(r.checks.some((c) => c.id === 'antigravity-quota'), false);
+});
+
+it('Antigravity 模式下没填直连 Key 为 warn 而非 fail，且检查 agy.exe', () => {
+  const r = buildChecks(healthy({
+    config: { backend: 'antigravity', hasKey: false, agExeFound: true, agModel: 'gemini-3.8-flash-medium' }
+  }));
+  assert.equal(levelOf(r, 'antigravity-exe'), 'ok');
+  assert.equal(levelOf(r, 'llm-key'), 'warn');
+  assert.match(byId(r, 'llm-key').why, /降级/);
+});
+
+it('Antigravity 模式下找不到 agy.exe → fail，并指明修复方向', () => {
+  const r = buildChecks(healthy({
+    config: { backend: 'antigravity', hasKey: true, agExeFound: false, agExe: 'C:\\missing\\agy.exe' }
+  }));
+  assert.equal(levelOf(r, 'antigravity-exe'), 'fail');
+  assert.match(byId(r, 'antigravity-exe').fix, /Antigravity|agy\.exe/);
+});
+
+it('Antigravity 降级中 → antigravity-quota 告警写明已降级', () => {
+  const r = buildChecks(healthy({
+    config: { backend: 'antigravity', hasKey: true, agExeFound: true },
+    quota: { degraded: true, level: 'exhausted', reason: '周额度见底' }
+  }));
+  const row = byId(r, 'antigravity-quota');
+  assert.equal(row?.level, 'warn');
+  assert.match(row.detail, /已降级/);
+});
+
+it('ui.mjs 的 mergeConfig 保留 antigravity 后端与字段，且 ui.html 脚本语法合法', () => {
+  const uiMjs = readFileSync(new URL('../app/ui.mjs', import.meta.url), 'utf8');
+  assert.ok(uiMjs.includes("backendIn === 'antigravity' ? 'antigravity'"), 'mergeConfig 应支持保留 antigravity');
+  assert.ok(uiMjs.includes('input.antigravity'), 'mergeConfig 应支持写入 antigravity 字段');
+  const html = readFileSync(new URL('../app/ui.html', import.meta.url), 'utf8');
+  const m = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(m && m[1], 'ui.html 应包含主脚本块');
+  new Function(m[1]);
+  assert.ok(html.includes('id="toast3"'), '模型与密钥页应有 toast3 提示元素');
+  assert.ok(html.includes('id="ag-panel"') && html.includes('id="btn-save-restart"'), '模型与密钥页应有 Antigravity 配置与保存并重启按钮');
 });
 
 console.log('');

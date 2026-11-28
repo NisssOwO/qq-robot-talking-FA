@@ -80,7 +80,7 @@ export function createAntigravityBackend(cfg, { log = () => {}, toolRegistry } =
   const cwd = String(acpCfg.cwd || ROOT);
   const model = String(acpCfg.model || 'gemini-3.8-flash-medium');
   const thoughtLevel = String(acpCfg.thoughtLevel || '');
-  const proxy = String(acpCfg.proxy || 'http://127.0.0.1:7890');
+  const proxy = acpCfg.proxy === undefined ? 'http://127.0.0.1:7890' : String(acpCfg.proxy).trim();
   // 测试时允许换掉子进程命令行（用 node 跑假 agy），生产不传就是 agy acp --stdio。
   const acpArgs = Array.isArray(acpCfg.args) && acpCfg.args.length ? acpCfg.args.map(String) : ['acp', '--stdio'];
 

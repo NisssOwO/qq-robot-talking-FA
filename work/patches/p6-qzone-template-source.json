@@ -23,13 +23,13 @@
       "path": "app/ui.html",
       "blocks": [
         {
-          "start": 2105,
-          "end": 2107,
+          "start": 2154,
+          "end": 2156,
           "text": "<!-- [qqbot-patch:p6-qzone-template-source] begin -->\n        <div class=\"hint\" id=\"qz-prompt-source\" style=\"white-space:pre-wrap\"></div>\n<!-- [qqbot-patch:p6-qzone-template-source] end -->"
         },
         {
-          "start": 2268,
-          "end": 2285,
+          "start": 2317,
+          "end": 2334,
           "text": "  // [qqbot-patch:p6-qzone-template-source] begin\n  if ($('qz-prompt-source')) {\n    const bits = [];\n    const filePath = String(pm?.file?.path ?? 'prompts/qzone-prompt.md');\n    bits.push(pm && pm.hash\n      ? `生效：sha256 ${pm.hash} · ${pm.chars} 字 · ${pm.lines} 行`\n      : '生效：读不到模板信息');\n    if (pm?.source === 'file') bits.push(`来自 ${filePath}（在这个框里保存会改成用面板这份）`);\n    else if (pm?.source === 'panel') bits.push('来自面板（存在 config.json 里）');\n    else bits.push('来自代码里的默认模板');\n    if (pm?.shadowed) {\n      bits.push(`注意：${filePath} 里还有一份不同的（sha256 ${pm.file?.hash ?? '?'} · ${String(pm.file?.chars ?? 0)} 字），当前用的是面板这份。想用文件那份，就把上面的框清空再保存。`);\n    }\n    const defHash = pm?.defaultMeta?.hash;\n    if (defHash && pm?.hash && pm.hash !== defHash) bits.push(`（默认模板是 sha256 ${defHash}）`);\n    $('qz-prompt-source').textContent = bits.join('\\n');\n  }\n  // [qqbot-patch:p6-qzone-template-source] end"
         }
       ]
