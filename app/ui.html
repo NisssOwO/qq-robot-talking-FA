@@ -982,11 +982,11 @@ modelView.innerHTML = head('MODEL / KEYS', '模型与密钥', '机器人要调�
         <div class="field"><label>代理地址</label><input id="agProxy" placeholder="http://127.0.0.1:7890" autocomplete="off" spellcheck="false"></div>
       </div>
       <div class="field">
-        <div id="ag-model-chips" class="chips">
-          <button type="button" class="chip-filter" data-ag-model="gemini-3.8-flash-medium">gemini-3.8-flash-medium</button>
-          <button type="button" class="chip-filter" data-ag-model="gemini-3.8-flash-high">gemini-3.8-flash-high</button>
-          <button type="button" class="chip-filter" data-ag-model="gemini-4-neon-high">gemini-4-neon-high</button>
+        <div class="field-actions">
+          <button id="btn-fetch-ag-models" type="button" class="btn mini">获取可用模型</button>
+          <span class="hint" id="ag-models-hint">点一下从本机 agy ACP 拉取当前订阅可用的模型</span>
         </div>
+        <div id="ag-model-chips" class="chips"></div>
         <div class="hint">常用推荐 <code>gemini-3.8-flash-medium</code>；代理留空表示直连不走代理。</div>
       </div>
       <div class="field">
@@ -4318,11 +4318,39 @@ if ($('btn-copy-ag-login')) {
     }
   };
 }
-if ($('ag-model-chips')) {
-  $('ag-model-chips').onclick = (ev) => {
-    const b = ev.target.closest('[data-ag-model]');
-    if (!b || !$('agModel')) return;
-    $('agModel').value = b.dataset.agModel;
+const AG_DEFAULT_MODELS = ['gemini-3.8-flash-medium', 'gemini-3.8-flash-high', 'gemini-4-neon-high'];
+renderModelChips('ag-model-chips', 'agModel', AG_DEFAULT_MODELS);
+if ($('btn-fetch-ag-models')) {
+  $('btn-fetch-ag-models').onclick = async () => {
+    const btn = $('btn-fetch-ag-models');
+    const hint = $('ag-models-hint');
+    btn.disabled = true;
+    if (hint) hint.textContent = '正在向 agy ACP 拉取可用模型…';
+    try {
+      const resp = await fetch('/panel/api/antigravity/models?force=1', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          exe: $('agExe')?.value ?? '',
+          proxy: $('agProxy')?.value ?? ''
+        })
+      });
+      const r = await resp.json().catch(() => ({ ok: false, error: 'HTTP ' + resp.status }));
+      if (!r.ok) {
+        if (hint) hint.textContent = `拉取失败：${r.error || '未知'}${r.hint ? ' · ' + r.hint : ''}`;
+        return;
+      }
+      const list = Array.isArray(r.models) && r.models.length ? r.models : AG_DEFAULT_MODELS;
+      renderModelChips('ag-model-chips', 'agModel', list);
+      if (hint) {
+        hint.textContent = `${list.length} 个模型可选（${r.ms ?? 0}ms${r.tier ? '，' + r.tier : ''}）`;
+      }
+      if (list.length && $('agModel') && !$('agModel').value) $('agModel').value = list[0];
+    } catch (e) {
+      if (hint) hint.textContent = '拉取失败：' + (e?.message ?? e);
+    } finally {
+      btn.disabled = false;
+    }
   };
 }
 if ($('agProxy')) $('agProxy').oninput = () => { $('agProxy').dataset.dirty = '1'; };

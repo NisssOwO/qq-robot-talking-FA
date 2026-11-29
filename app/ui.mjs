@@ -30,6 +30,7 @@ import { buildChecks } from '../src/selfcheck.mjs';
 import { parseLock, judgeLock, describeLock, processStartTime } from '../src/bridge-lock.mjs';
 // [qqbot-patch:p11-antigravity-quota] begin
 import { parseUsageOutput, parseCreditsOutput, geminiQuota, evaluateQuota } from '../src/backend/agy-quota.mjs';
+import { createAgyAcpClient, describeSessionModels } from '../src/backend/agy-acp-client.mjs';
 // [qqbot-patch:p11-antigravity-quota] end
 
 const APP_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -120,6 +121,7 @@ function readConfig() {
 // 机器人之后说话就会带着这段噪声。CLI 打印模式每次约 3 秒，5 分钟内复用结果。
 const QUOTA_TTL_MS = 5 * 60 * 1000;
 let quotaCache = { at: 0, value: null };
+let agModelsCache = { at: 0, key: '', value: null };
 
 function runAgyOnce(exe, prompt, proxy, timeoutMs = 30000) {
   return new Promise((resolve, reject) => {
@@ -210,6 +212,48 @@ async function antigravityQuota({ force = false, cacheOnly = false } = {}) {
   };
   quotaCache = { at: value.at, value };
   return { cached: false, ...value, degrade: readAgyDegrade() };
+}
+
+async function antigravityModels({ exe: exeIn, proxy: proxyIn, force = false } = {}) {
+  const cfg = readConfig() ?? {};
+  const ag = cfg?.antigravity ?? {};
+  const exe = String(exeIn ?? '').trim() || resolveAgyExe(ag);
+  const proxy = proxyIn === undefined ? resolveAgyProxy(ag) : String(proxyIn).trim();
+  if (!fs.existsSync(exe)) throw new Error(`没找到 agy：${exe}`);
+  const cacheKey = `${exe}|${proxy}`;
+  if (!force && agModelsCache.value && agModelsCache.key === cacheKey && Date.now() - agModelsCache.at < QUOTA_TTL_MS) {
+    return { cached: true, ...agModelsCache.value };
+  }
+  const started = Date.now();
+  const env = proxy ? { HTTP_PROXY: proxy, HTTPS_PROXY: proxy, http_proxy: proxy, https_proxy: proxy } : {};
+  const client = createAgyAcpClient({ exe, cwd: ROOT, env, requestTimeoutMs: 25_000 });
+  let sessionId = '';
+  try {
+    await client.initialize();
+    const res = await client.newSession({ cwd: ROOT, mcpServers: [] });
+    sessionId = String(res?.sessionId ?? '');
+    const info = describeSessionModels(res);
+    const seen = new Set();
+    const models = [];
+    for (const id of [...(info.modelChoices || []), ...(info.models || []).map((m) => m?.id)]) {
+      const s = String(id ?? '').trim();
+      if (!s || seen.has(s)) continue;
+      seen.add(s);
+      models.push(s);
+    }
+    const value = {
+      at: Date.now(),
+      ms: Date.now() - started,
+      models,
+      current: info.modelId || '',
+      tier: info.tier || null
+    };
+    agModelsCache = { at: value.at, key: cacheKey, value };
+    return { cached: false, ...value };
+  } finally {
+    if (sessionId) await client.closeSession(sessionId).catch(() => {});
+    client.kill();
+  }
 }
 // [qqbot-patch:p11-antigravity-quota] end
 
@@ -2167,6 +2211,23 @@ const server = http.createServer(async (req, res) => {
           const cacheOnly = url.searchParams.get('cacheOnly') === '1';
           const value = await antigravityQuota({ force: url.searchParams.get('force') === '1', cacheOnly });
           if (!value) return json(res, 200, { ok: true, empty: true, cached: false, degrade: readAgyDegrade() });
+          return json(res, 200, { ok: true, ...value });
+        } catch (error) {
+          const msg = String(error?.message ?? error);
+          const diag = classifyAgyError(msg);
+          return json(res, 200, { ok: false, error: msg, code: diag.code, hint: diag.hint });
+        }
+      }
+      if (sub === 'antigravity/models' && (req.method === 'GET' || req.method === 'POST')) {
+        try {
+          const input = req.method === 'POST'
+            ? JSON.parse((await readBody(req)) || '{}')
+            : Object.fromEntries(url.searchParams.entries());
+          const value = await antigravityModels({
+            exe: input.exe,
+            proxy: input.proxy,
+            force: url.searchParams.get('force') === '1' || input.force === true
+          });
           return json(res, 200, { ok: true, ...value });
         } catch (error) {
           const msg = String(error?.message ?? error);

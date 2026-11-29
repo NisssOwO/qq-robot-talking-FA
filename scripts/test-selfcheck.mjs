@@ -361,6 +361,7 @@ it('ui.mjs 的 mergeConfig 保留 antigravity 后端与字段，且 ui.html 脚�
   new Function(m[1]);
   assert.ok(html.includes('id="toast3"'), '模型与密钥页应有 toast3 提示元素');
   assert.ok(html.includes('id="ag-panel"') && html.includes('id="btn-save-restart"'), '模型与密钥页应有 Antigravity 配置与保存并重启按钮');
+  assert.ok(html.includes('id="btn-fetch-ag-models"') && uiMjs.includes("sub === 'antigravity/models'"), '应提供 Antigravity 获取可用模型按钮与接口');
 });
 
 console.log('');
