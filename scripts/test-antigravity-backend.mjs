@@ -3,7 +3,7 @@
 //
 // 运行：F:\node-v24.16.0-win-x64\node.exe scripts\test-antigravity-backend.mjs
 
-import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -123,11 +123,11 @@ mkdirSync(root, { recursive: true });
 const fakePath = path.join(root, 'fake-agy.mjs');
 writeFileSync(fakePath, FAKE, 'utf8');
 
-function makeBackend(mode) {
+function makeBackend(mode, opts = {}) {
   return createBackend(
     {
       backend: 'antigravity',
-      stateDir: path.join(root, `state-${mode}-${Math.random().toString(36).slice(2, 6)}`),
+      stateDir: opts.stateDir ?? path.join(root, `state-${mode}-${Math.random().toString(36).slice(2, 6)}`),
       antigravity: {
         exe: process.execPath,
         args: [fakePath, 'acp', '--stdio'],
@@ -137,7 +137,7 @@ function makeBackend(mode) {
         env: { FAKE_AGY_MODE: mode }
       }
     },
-    { log: () => {} }
+    { log: opts.logs ? (m) => opts.logs.push(String(m)) : () => {} }
   );
 }
 
@@ -331,6 +331,38 @@ async function drain(backend, sessionId, timeoutMs = 20_000) {
   try { createBackend({ backend: 'nope' }, { log: () => {} }); } catch (e) { threw = e; }
   ok('未知 backend 抛错', !!threw);
   ok('错误信息列出三种', /antigravity/.test(String(threw?.message)));
+}
+
+// ── 9. 旧会话文件里的脏模型名回落到配置值 ────────────────────────────────
+// 11-28 修 bug 之前，bridge 的 llm.model（deepseek-v4.1-flash）被写进了会话文件，
+// loadSession 直接吃它，建会话就走到「不在可选清单 → 用默认 gemini-4-neon」。
+// 这一组守的是：磁盘上的脏值不能再影响选型。
+{
+  const stateDir = path.join(root, 'state-dirty-model');
+  const b1 = makeBackend('ok', { stateDir });
+  const created = await b1.sessions.create({ workspaceId: 'ws-1' });
+  const sid = created.result.value.sessionId;
+  b1.events.follow(sid);
+  await b1.sessions.prompt({ sessionId: sid, content: [{ type: 'text', text: '第一轮' }] });
+  await drain(b1, sid, 10_000);
+  await b1.dispose();
+
+  const file = path.join(stateDir, 'antigravity', 'sessions', `${sid}.json`);
+  const saved = JSON.parse(readFileSync(file, 'utf8'));
+  eq('会话文件里存的是配置的模型名', saved.model, 'gemini-3.8-flash-medium');
+  saved.model = 'deepseek-v4.1-flash';
+  writeFileSync(file, JSON.stringify(saved), 'utf8');
+
+  const logs = [];
+  const b2 = makeBackend('ok', { stateDir, logs });
+  b2.events.follow(sid);
+  await b2.sessions.prompt({ sessionId: sid, content: [{ type: 'text', text: '第二轮' }] });
+  const { events } = await drain(b2, sid, 10_000);
+
+  ok('脏模型名没让会话落到默认', !logs.some((l) => l.includes('不在可选清单')), logs.join(' | ').slice(0, 200));
+  ok('按配置的模型建了会话', logs.some((l) => l.includes('模型设为 gemini-3.8-flash')), logs.join(' | ').slice(0, 300));
+  eq('第二轮正常结束', events.find((e) => e.type === 'turn/end')?.data?.reason?.kind, 'completed');
+  await b2.dispose();
 }
 
 // Windows 上假子进程退出得比 rmSync 慢，目录常被占着——清不掉就算了，临时目录自己会收。

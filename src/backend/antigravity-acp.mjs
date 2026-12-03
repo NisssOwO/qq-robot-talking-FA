@@ -271,7 +271,9 @@ let locationHits = 0;
       workspaceId: data.workspaceId,
       preset: data.preset ?? null,
       acpSessionId: data.acpSessionId ?? null,
-      model: data.model ?? model,
+      // 旧会话文件可能存着修复前写进去的非 ACP 模型名（如 deepseek-v4.1-flash），
+      // 直接吃会让建会话走到「不在可选清单 → 用默认」，而默认 gemini-4-neon 比配置的贵一个量级。
+      model: ACP_MODEL_RE.test(String(data.model ?? '')) ? data.model : model,
       thoughtLevel: data.thoughtLevel ?? thoughtLevel,
       recent: Array.isArray(data.recent) ? data.recent : [],
       createdAt: data.createdAt ?? nowIso(),
